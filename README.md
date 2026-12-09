@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/micromagic-logo.webp" width="192" alt="MicroMagic logo"></p>
+
 # MicroMagic | Hyper-V VM CPU Aggregation
 
 > **Smarter monitoring. Less noise. More control.**
