@@ -1,37 +1,54 @@
-# MicroMagic | Hyper-V VM CPU Monitoring
+# MicroMagic | Hyper-V VM CPU Aggregation
 
-> Smarter monitoring. Less noise. More control.
+> **Smarter monitoring. Less noise. More control.**
 
-An independently developed community management pack for System Center Operations Manager (SCOM), focused on virtual machine and host CPU performance monitoring in Hyper-V environments.
+Independent community management pack for System Center Operations Manager (SCOM).
 
-## Project status
+**Status:** pre-release development · **Source version:** 2.1.0.2
 
-**Pre-release development.** Source review, sealing, documentation and release validation are pending. No supported release is currently available.
+## Why this management pack exists
 
-## Why this project exists
+Per-vCPU counters create multiple performance series per VM and complicate capacity analysis. This pack aggregates them at VM level and uses a persistent GUID-keyed VM class to help maintain monitoring identity across live migration.
 
-Per-virtual-processor performance data can be difficult to interpret at scale. This project aims to provide VM-level CPU metrics alongside host-level metrics, with persistent VM identity across live migration.
+## Design and features
 
-## Planned capabilities
+Discovery uses Get-VM and falls back to Hyper-V WMI plus individual GUID lookups if bulk enumeration fails. Collection is based on native Hyper-V performance counters and PowerShell aggregation. Unsupported counters may produce no samples; missing data must not be read as zero. The summed total can exceed 100% and must be interpreted against vCPU count. Dispatch-weighted metrics and the running vCPU-to-logical-processor ratio describe different aspects of CPU scheduling; the ratio is not utilisation.
 
-- Aggregated guest, hypervisor and total CPU run time at VM level.
-- Host-level CPU performance metrics.
-- Persistent VM identity and resilient discovery.
-- Independently configurable collection and monitoring workflows.
-- Optional threshold-based health monitoring.
+## Default monitoring configuration
 
-## Distribution
+| Workflow type | Total | Enabled in source |
+| --- | --- | --- |
+| Rules | 13 | 10 |
+| Unit monitors | 13 | 0 |
+| Discoveries | 1 | 1 |
 
-The intended distribution model is a sealed management pack with separate unsealed override management packs. Source XML, installation guidance, workflow defaults and compatibility information will accompany releases.
 
-## Support and contributions
+## Installation and configuration
 
-Community feedback is welcome once a test release is available. Please remove identifying information, credentials and environment-specific details from any diagnostic output before sharing it.
+Import the prerequisite Hyper-V Library and Discovery MPs; confirm the Hyper-V role is discovered and the agent can access Hyper-V PowerShell, WMI and local counters. Allow discovery and collection to run. Open the classic performance views and verify VM and host series. All 13 threshold monitors are disabled initially: baseline the workload, then enable only selected monitors and tune thresholds and sample count. Three collection rules (wake time, scheduler queue and vCPU ratio) are opt-in.
+
+Read the [administration guide](docs/Administration-Guide.md) for dependencies, individual workflow IDs, defaults, override parameters, tasks, views and limitations.
+
+## Source and releases
+
+- [Management pack XML](src/HyperV.MPE.VMCPU.Aggregation.xml) — development source, not a sealed release.
+- [Release checklist](docs/RELEASE-CHECKLIST.md) — validation requirements.
+- [Releases](https://github.com/MicroMagic-Labs/SCOM.HyperV.VMCPU/releases) — no published sealed release yet.
+
+The intended distribution model is a sealed MP with separate unsealed override MPs. Compatibility and upgrade validation are pending. Do not interpret this source version as a supported production release.
+
+## Limitations
+
+Counter availability depends on host OS and configuration. Thresholds are starting values, not universal sizing recommendations. Validate migration continuity, object discovery and counter support in your own environment; this pack does not replace all native Hyper-V monitoring.
+
+## Feedback
+
+When reporting an issue, include the MP version, SCOM version/update rollup, target OS, effective workflow configuration, expected behaviour and actual behaviour. Remove identifying information and secrets from diagnostics before sharing.
 
 ## Licence
 
-Distribution and licensing are pending review.
+Distribution and licensing pending review.
 
 ---
 
-Maintained by **MicroMagic**. Independent community software; not an official Microsoft product.
+**MicroMagic** · Independently developed community software; not an official Microsoft product.
