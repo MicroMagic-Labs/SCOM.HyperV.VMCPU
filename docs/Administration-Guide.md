@@ -4,11 +4,17 @@
 
 ## Why this management pack exists
 
-Per-vCPU counters create multiple performance series per VM and complicate capacity analysis. This pack aggregates them at VM level and uses a persistent GUID-keyed VM class to help maintain monitoring identity across live migration.
+Ever tried to work out how busy a Hyper-V VM really is from a chart full of individual vCPU counters? It gets messy surprisingly quickly, especially when a VM moves between hosts.
+
+The idea behind this pack is simple: give each VM a useful set of CPU metrics, without losing sight of what is happening on the host. A persistent VM identity based on its GUID is designed to keep that history together across live migrations.
 
 ## Design and features
 
-Discovery uses Get-VM and falls back to Hyper-V WMI plus individual GUID lookups if bulk enumeration fails. Collection is based on native Hyper-V performance counters and PowerShell aggregation. Unsupported counters may produce no samples; missing data must not be read as zero. The summed total can exceed 100% and must be interpreted against vCPU count. Dispatch-weighted metrics and the running vCPU-to-logical-processor ratio describe different aspects of CPU scheduling; the ratio is not utilisation.
+- **See the bigger picture.** Collect average guest, hypervisor and total CPU run time, the busiest vCPU and the summed total, alongside scheduling and host metrics.
+- **Keep discovery moving.** If `Get-VM` fails during bulk enumeration, the pack falls back to Hyper-V WMI and individual GUID lookups so one problematic VM need not hold up the rest.
+- **Understand the numbers.** PowerShell combines native Hyper-V counters into meaningful VM-level and host-level measurements. A summed CPU reading can exceed 100% on a multi-vCPU VM. Dispatch-weighted values and the running vCPU-to-logical-processor ratio tell different stories; the ratio is not CPU utilisation.
+
+Some counters depend on the host OS. If a counter is unavailable, you may see no samples rather than a zero.
 
 ## Default monitoring configuration
 
@@ -19,10 +25,13 @@ Discovery uses Get-VM and falls back to Hyper-V WMI plus individual GUID lookups
 | Discoveries | 1 | 1 |
 
 
-## Installation and configuration
+## Getting started
 
-Import the prerequisite Hyper-V Library and Discovery MPs; confirm the Hyper-V role is discovered and the agent can access Hyper-V PowerShell, WMI and local counters. Allow discovery and collection to run. Open the classic performance views and verify VM and host series. All 13 threshold monitors are disabled initially: baseline the workload, then enable only selected monitors and tune thresholds and sample count. Three collection rules (wake time, scheduler queue and vCPU ratio) are opt-in.
+Start by importing the required Hyper-V Library and Discovery MPs, then check that SCOM has discovered the Hyper-V role. The agent needs access to Hyper-V PowerShell, WMI and the local performance counters.
 
+Once discovery and collection have had a chance to run, take a look at the classic performance views. You should be able to explore both VM and host metrics.
+
+**Get to know your workload before switching on alerts.** All 13 threshold monitors are disabled by default on purpose. Enable the ones that make sense for you, and adjust their thresholds and consecutive sample counts. Wake time, scheduler queue and vCPU ratio collection rules are also opt-in.
 
 ## Dependencies
 
@@ -144,6 +153,19 @@ SCOM output series are not necessarily native PerfMon paths. VM means, maxima, s
 
 ## Upgrades and removal
 
-Keep MP and workflow IDs and the sealing key stable across compatible releases. Back up overrides, confirm dependencies, and validate clean import and in-place upgrade. Removing the MP can remove discovered objects and interrupt monitoring history. Plan a separate migration when moving from unsealed to sealed.
+Before upgrading, back up your overrides, check the dependencies and validate both a clean import and an in-place upgrade. Compatible releases will retain the MP and workflow IDs and sealing key. Bear in mind that removing an MP can remove discovered objects and interrupt monitoring history. If you're moving from an unsealed version to a sealed one, plan that as a separate migration rather than a routine upgrade.
 
 See the [release checklist](RELEASE-CHECKLIST.md) for outstanding validation. No sealed binary or verified compatibility matrix has been published.
+
+## A few things to bear in mind
+
+Not every counter is available on every Hyper-V host. The supplied thresholds are a starting point, not a one-size-fits-all capacity recommendation. Check counter availability, discovery and performance continuity during live migration before relying on them. Keep the native Hyper-V monitoring you still need.
+
+## A note before you deploy
+
+MicroMagic is a community project, shared in the hope that it makes life a little easier for other SCOM administrators. It is independently developed and is not an official Microsoft product or endorsed or supported by Microsoft.
+
+The software and documentation are provided as-is, without warranties or guarantees of accuracy, reliability, fitness for a particular purpose or uninterrupted operation. Use them at your own risk. Please review the code and configuration, back up your overrides and test in a safe, non-production environment before deploying to production.
+
+To the extent permitted by applicable law, MicroMagic and contributors accept no liability for loss, damage, downtime, missed alerts or other consequences arising from use of, or inability to use, the software or documentation. Nothing in this notice excludes liability that cannot lawfully be excluded. Community support is best-effort; there is no guaranteed response time or commitment to ongoing maintenance.
+
