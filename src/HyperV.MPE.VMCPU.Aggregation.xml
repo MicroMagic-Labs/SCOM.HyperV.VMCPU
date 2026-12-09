@@ -1,0 +1,3278 @@
+<?xml version='1.0' encoding='UTF-8'?>
+<ManagementPack xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:xsl="http://www.w3.org/1999/XSL/Transform" ContentReadable="true" SchemaVersion="2.0">
+  <Manifest>
+    <Identity>
+      <ID>HyperV.MPE.VMCPU.Aggregation</ID>
+      <Version>2.1.0.2</Version>
+    </Identity>
+    <Name>HyperV.MPE.VMCPU.Aggregation</Name>
+    <References>
+      <Reference Alias="System">
+        <ID>System.Library</ID>
+        <Version>7.5.8501.0</Version>
+        <PublicKeyToken>31bf3856ad364e35</PublicKeyToken>
+      </Reference>
+      <Reference Alias="SC">
+        <ID>Microsoft.SystemCenter.Library</ID>
+        <Version>7.0.8427.0</Version>
+        <PublicKeyToken>31bf3856ad364e35</PublicKeyToken>
+      </Reference>
+      <Reference Alias="DW">
+        <ID>Microsoft.SystemCenter.DataWarehouse.Library</ID>
+        <Version>7.0.8427.0</Version>
+        <PublicKeyToken>31bf3856ad364e35</PublicKeyToken>
+      </Reference>
+      <Reference Alias="Perf">
+        <ID>System.Performance.Library</ID>
+        <Version>7.0.8427.0</Version>
+        <PublicKeyToken>31bf3856ad364e35</PublicKeyToken>
+      </Reference>
+      <Reference Alias="Windows">
+        <ID>Microsoft.Windows.Library</ID>
+        <Version>7.5.8501.0</Version>
+        <PublicKeyToken>31bf3856ad364e35</PublicKeyToken>
+      </Reference>
+      <Reference Alias="HVLib">
+        <ID>Microsoft.Windows.HyperV.Library</ID>
+        <Version>11.0.1.0</Version>
+        <PublicKeyToken>31bf3856ad364e35</PublicKeyToken>
+      </Reference>
+      <Reference Alias="HVDiscovery">
+        <ID>Microsoft.Windows.HyperV.Discovery</ID>
+        <Version>11.0.1.0</Version>
+        <PublicKeyToken>31bf3856ad364e35</PublicKeyToken>
+      </Reference>
+      <Reference Alias="Health">
+        <ID>System.Health.Library</ID>
+        <Version>7.0.8427.0</Version>
+        <PublicKeyToken>31bf3856ad364e35</PublicKeyToken>
+      </Reference>
+    </References>
+  </Manifest>
+  <TypeDefinitions>
+    <EntityTypes>
+      <ClassTypes>
+        <ClassType ID="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine" Accessibility="Public" Abstract="false" Base="Windows!Microsoft.Windows.ApplicationComponent" Hosted="false" Singleton="false" Extension="false">
+          <Property ID="VMId" Type="string" Key="true" CaseSensitive="false" MaxLength="64" MinLength="1" Required="true"/>
+          <Property ID="VMName" Type="string" Key="false" CaseSensitive="false" MaxLength="256" MinLength="0" Required="false"/>
+        </ClassType>
+      </ClassTypes>
+    </EntityTypes>
+    <ModuleTypes>
+      <DataSourceModuleType ID="HyperV.MPE.VMCPU.Aggregation.DataSource" Accessibility="Public" Batching="false">
+        <Configuration>
+          <xsd:element name="IntervalSeconds" type="xsd:integer"/>
+          <xsd:element name="VMName" type="xsd:string"/>
+          <xsd:element name="VMId" type="xsd:string"/>
+        </Configuration>
+        <OverrideableParameters>
+          <OverrideableParameter ID="IntervalSeconds" Selector="$Config/IntervalSeconds$" ParameterType="int"/>
+        </OverrideableParameters>
+        <ModuleImplementation Isolation="Any">
+          <Composite>
+            <MemberModules>
+              <DataSource ID="Scheduler" TypeID="System!System.SimpleScheduler">
+                <IntervalSeconds>$Config/IntervalSeconds$</IntervalSeconds>
+                <SyncTime/>
+              </DataSource>
+              <ProbeAction ID="Probe" TypeID="Windows!Microsoft.Windows.PowerShellPropertyBagProbe">
+                <ScriptName>HyperV_VMCPU_Aggregation.ps1</ScriptName>
+                <ScriptBody>param(
+    [Parameter(Mandatory = $true)][string]$VMName,
+    [Parameter(Mandatory = $true)][string]$VMId
+)
+# Target: Microsoft.Windows.HyperV.Discovery.VirtualMachine.
+# This workflow runs locally on the SCOM-managed Hyper-V host; no remote PowerShell.
+# IMPORTANT: a missing/off/migrating VM must produce NO property bag, not a zero.
+try {
+    $Guid = [guid]$VMId
+    $VM = Get-VM -Id $Guid -ErrorAction SilentlyContinue
+    if ($null -eq $VM -or $VM.State -ne 'Running') { return }
+    $VMName = [string]$VM.Name
+
+    $Expected = [int](Get-VMProcessor -VM $VM -ErrorAction Stop).Count
+    if ($Expected -lt 1) { return }
+
+    $CounterPaths = @(
+        '\Hyper-V Hypervisor Virtual Processor(*)\% Guest Run Time',
+        '\Hyper-V Hypervisor Virtual Processor(*)\% Hypervisor Run Time',
+        '\Hyper-V Hypervisor Virtual Processor(*)\% Total Run Time'
+    )
+    # Use the last of two cooked samples, as confirmed in the host-side pilot.
+    $Sample = Get-Counter -Counter $CounterPaths -SampleInterval 1 -MaxSamples 2 -ErrorAction Stop |
+        Select-Object -Last 1
+    if ($null -eq $Sample) { return }
+
+    $InstancePattern = '^{0}:Hv VP (\d+)$' -f [regex]::Escape($VMName)
+    $Sets = @{}
+    foreach ($Counter in @('% Guest Run Time', '% Hypervisor Run Time', '% Total Run Time')) {
+        $Set = @($Sample.CounterSamples | Where-Object {
+            $_.InstanceName -match $InstancePattern -and
+            $_.Path.EndsWith('\' + $Counter, [StringComparison]::OrdinalIgnoreCase)
+        })
+        if ($Set.Count -ne $Expected) { return }
+
+        # Confirm each vCPU index is present once; reject incomplete/mixed samples.
+        $Indices = @($Set | ForEach-Object {
+            if ($_.InstanceName -match $InstancePattern) { [int]$Matches[1] }
+        } | Sort-Object -Unique)
+        if ($Indices.Count -ne $Expected) { return }
+        $ExpectedIndices = @(0..($Expected - 1))
+        if ((Compare-Object $Indices $ExpectedIndices).Count -gt 0) { return }
+        foreach ($Entry in $Set) {
+            $Value = [double]$Entry.CookedValue
+            if ([double]::IsNaN($Value) -or [double]::IsInfinity($Value) -or $Value -lt 0) { return }
+        }
+        $Sets[$Counter] = $Set
+    }
+
+    # Recheck identity, state, and configured vCPU count after sampling.
+    $VMPost = Get-VM -Id $Guid -ErrorAction SilentlyContinue
+    if ($null -eq $VMPost -or $VMPost.State -ne 'Running' -or $VMPost.Name -ne $VMName) { return }
+    $ExpectedPost = [int](Get-VMProcessor -VM $VMPost -ErrorAction Stop).Count
+    if ($ExpectedPost -ne $Expected) { return }
+
+    $GuestStats = $Sets['% Guest Run Time'] | Measure-Object -Property CookedValue -Average
+    $HypervisorStats = $Sets['% Hypervisor Run Time'] | Measure-Object -Property CookedValue -Average
+    $TotalStats = $Sets['% Total Run Time'] | Measure-Object -Property CookedValue -Average -Sum -Maximum
+
+    $API = New-Object -ComObject 'MOM.ScriptAPI'
+    $Bag = $API.CreatePropertyBag()
+    # Resolve the canonical Hyper-V name by VM GUID on the collecting host.
+    # This is not the potentially different Failover Cluster role name.
+    $Bag.AddValue('ActualVMName', $VMName)
+    $Bag.AddValue('AvgGuest', [double]$GuestStats.Average)
+    $Bag.AddValue('AvgHypervisor', [double]$HypervisorStats.Average)
+    $Bag.AddValue('AvgTotal', [double]$TotalStats.Average)
+    $Bag.AddValue('MaxTotal', [double]$TotalStats.Maximum)
+    $Bag.AddValue('SumTotal', [double]$TotalStats.Sum)
+    $Bag
+}
+catch {
+    # Do not create a performance datum on failure. Errors are best diagnosed
+    # with the accompanying host-side validation script and SCOM agent logs.
+    return
+}
+</ScriptBody>
+                <Parameters>
+                  <Parameter>
+                    <Name>VMName</Name>
+                    <Value>$Config/VMName$</Value>
+                  </Parameter>
+                  <Parameter>
+                    <Name>VMId</Name>
+                    <Value>$Config/VMId$</Value>
+                  </Parameter>
+                </Parameters>
+                <TimeoutSeconds>120</TimeoutSeconds>
+              </ProbeAction>
+            </MemberModules>
+            <Composition>
+              <Node ID="Probe">
+                <Node ID="Scheduler"/>
+              </Node>
+            </Composition>
+          </Composite>
+        </ModuleImplementation>
+        <OutputType>System!System.PropertyBagData</OutputType>
+      </DataSourceModuleType>
+      <DataSourceModuleType ID="HyperV.MPE.VMCPU.Aggregation.Scheduling.DataSource" Accessibility="Public" Batching="false">
+        <Configuration>
+          <xsd:element name="IntervalSeconds" type="xsd:integer"/>
+          <xsd:element name="VMName" type="xsd:string"/>
+          <xsd:element name="VMId" type="xsd:string"/>
+          <xsd:element name="Mode" type="xsd:string"/>
+        </Configuration>
+        <OverrideableParameters>
+          <OverrideableParameter ID="IntervalSeconds" Selector="$Config/IntervalSeconds$" ParameterType="int"/>
+        </OverrideableParameters>
+        <ModuleImplementation Isolation="Any">
+          <Composite>
+            <MemberModules>
+              <DataSource ID="Scheduler" TypeID="System!System.SimpleScheduler">
+                <IntervalSeconds>$Config/IntervalSeconds$</IntervalSeconds>
+                <SyncTime/>
+              </DataSource>
+              <ProbeAction ID="Probe" TypeID="Windows!Microsoft.Windows.PowerShellPropertyBagProbe">
+                <ScriptName>HyperV_VMCPU_Scheduling_v1.1.ps1</ScriptName>
+                <ScriptBody>param(
+  [Parameter(Mandatory = $true)][string]$VMName,
+  [Parameter(Mandatory = $true)][string]$VMId,
+  [Parameter(Mandatory = $true)][string]$Mode
+)
+# Run locally under the SCOM agent on the host currently holding the VM.
+# Suppress all output for stopped/migrating/incomplete VMs; never emit fake zeroes.
+try {
+    $Guid = [guid]$VMId
+    $VM = Get-VM -Id $Guid -ErrorAction SilentlyContinue
+    if ($null -eq $VM -or $VM.State -ne 'Running') { return }
+    $VMName = [string]$VM.Name
+    $Expected = [int](Get-VMProcessor -VM $VM -ErrorAction Stop).Count
+    if ($Expected -lt 1) { return }
+
+    $Wait = 'CPU Wait Time Per Dispatch'
+    $Dispatch = 'Logical Processor Dispatches/sec'
+    switch ($Mode) {
+        'WaitDispatch' { $Measure = $Wait }
+        'Contention'  { $Measure = 'CPU Contention Time Per Dispatch' }
+        'Wake'        { $Measure = 'CPU Wake Up Time Per Dispatch' }
+        default       { return }
+    }
+
+    # On Server 2022, unsupported Server 2025 counters are quietly suppressed.
+    $Names = @(Get-Counter -ListSet 'Hyper-V Hypervisor Virtual Processor' -ErrorAction Stop).Counter
+    foreach ($Required in @($Measure, $Dispatch)) {
+        if (-not @($Names | Where-Object {
+            $_.EndsWith('\' + $Required, [StringComparison]::OrdinalIgnoreCase)
+        }).Count) { return }
+    }
+
+    $Paths = @(
+        ('\Hyper-V Hypervisor Virtual Processor(*)\' + $Measure),
+        ('\Hyper-V Hypervisor Virtual Processor(*)\' + $Dispatch)
+    )
+    $Snap = Get-Counter -Counter $Paths -SampleInterval 1 -MaxSamples 2 -ErrorAction Stop |
+        Select-Object -Last 1
+    if ($null -eq $Snap) { return }
+    $VMMatch = '^{0}:Hv VP (\d+)$' -f [regex]::Escape($VMName)
+
+    function Get-IndexedSamples([string]$Name) {
+        $Map = @{}
+        $Found = @($Snap.CounterSamples | Where-Object {
+            $_.InstanceName -match $VMMatch -and
+            $_.Path.EndsWith('\' + $Name, [StringComparison]::OrdinalIgnoreCase)
+        })
+        if ($Found.Count -ne $Expected) { return $null }
+        foreach ($Row in $Found) {
+            if ($Row.InstanceName -notmatch $VMMatch) { return $null }
+            $Index = [int]$Matches[1]
+            $Value = [double]$Row.CookedValue
+            if ($Index -lt 0 -or $Index -ge $Expected -or $Map.ContainsKey($Index) -or
+                [double]::IsNaN($Value) -or [double]::IsInfinity($Value) -or $Value -lt 0) { return $null }
+            $Map[$Index] = $Value
+        }
+        if ($Map.Count -ne $Expected) { return $null }
+        return ,$Map
+    }
+
+    $Values = Get-IndexedSamples $Measure
+    $Rates = Get-IndexedSamples $Dispatch
+    if ($null -eq $Values -or $null -eq $Rates) { return }
+
+    # Avoid publishing an instant where the VM moved/reconfigured while sampling.
+    $VMPost = Get-VM -Id $Guid -ErrorAction SilentlyContinue
+    if ($null -eq $VMPost -or $VMPost.State -ne 'Running' -or $VMPost.Name -ne $VMName -or
+        [int](Get-VMProcessor -VM $VMPost -ErrorAction Stop).Count -ne $Expected) { return }
+
+    $TotalRates = 0.0
+    $WeightedSum = 0.0
+    $ActiveMax = $null
+    for ($i = 0; $i -lt $Expected; $i++) {
+        $Rate = [double]$Rates[$i]
+        $Val = [double]$Values[$i]
+        $TotalRates += $Rate
+        $WeightedSum += $Val * $Rate
+        if ($Rate -gt 0 -and ($null -eq $ActiveMax -or $Val -gt $ActiveMax)) { $ActiveMax = $Val }
+    }
+    if ($TotalRates -le 0 -or $null -eq $ActiveMax) { return }
+
+    $API = New-Object -ComObject 'MOM.ScriptAPI'
+    $Bag = $API.CreatePropertyBag()
+    # Resolve the canonical Hyper-V name by VM GUID on the collecting host.
+    # This is not the potentially different Failover Cluster role name.
+    $Bag.AddValue('ActualVMName', $VMName)
+    if ($Mode -eq 'WaitDispatch') {
+        $Bag.AddValue('AvgWait', [double]($WeightedSum / $TotalRates))
+        $Bag.AddValue('MaxWait', [double]$ActiveMax)
+        $Bag.AddValue('SumDispatch', [double]$TotalRates)
+    }
+    elseif ($Mode -eq 'Contention') {
+        $Bag.AddValue('AvgContention', [double]($WeightedSum / $TotalRates))
+    }
+    elseif ($Mode -eq 'Wake') {
+        $Bag.AddValue('AvgWake', [double]($WeightedSum / $TotalRates))
+    }
+    $Bag
+}
+catch {
+    # No performance data if unsupported or temporarily unavailable.
+    return
+}
+</ScriptBody>
+                <Parameters>
+                  <Parameter>
+                    <Name>VMName</Name>
+                    <Value>$Config/VMName$</Value>
+                  </Parameter>
+                  <Parameter>
+                    <Name>VMId</Name>
+                    <Value>$Config/VMId$</Value>
+                  </Parameter>
+                  <Parameter>
+                    <Name>Mode</Name>
+                    <Value>$Config/Mode$</Value>
+                  </Parameter>
+                </Parameters>
+                <TimeoutSeconds>120</TimeoutSeconds>
+              </ProbeAction>
+            </MemberModules>
+            <Composition>
+              <Node ID="Probe">
+                <Node ID="Scheduler"/>
+              </Node>
+            </Composition>
+          </Composite>
+        </ModuleImplementation>
+        <OutputType>System!System.PropertyBagData</OutputType>
+      </DataSourceModuleType>
+      <DataSourceModuleType ID="HyperV.MPE.VMCPU.Aggregation.Host.DataSource" Accessibility="Public" Batching="false">
+        <Configuration>
+          <xsd:element name="IntervalSeconds" type="xsd:integer"/>
+          <xsd:element name="Mode" type="xsd:string"/>
+        </Configuration>
+        <OverrideableParameters>
+          <OverrideableParameter ID="IntervalSeconds" Selector="$Config/IntervalSeconds$" ParameterType="int"/>
+        </OverrideableParameters>
+        <ModuleImplementation Isolation="Any">
+          <Composite>
+            <MemberModules>
+              <DataSource ID="Scheduler" TypeID="System!System.SimpleScheduler">
+                <IntervalSeconds>$Config/IntervalSeconds$</IntervalSeconds>
+                <SyncTime/>
+              </DataSource>
+              <ProbeAction ID="Probe" TypeID="Windows!Microsoft.Windows.PowerShellPropertyBagProbe">
+                <ScriptName>HyperV_HostCPU_v2.0.0.3.ps1</ScriptName>
+                <ScriptBody>param([Parameter(Mandatory = $true)][string]$Mode)
+# Local, host-role-targeted collector. No metric is attributed to a VM here.
+try {
+    $Metric = 'HostValue'
+    switch ($Mode) {
+        'HostTotal' {
+            $Path = '\Hyper-V Hypervisor Logical Processor(*)\% Total Run Time'
+            $Snapshot = Get-Counter -Counter $Path -SampleInterval 1 -MaxSamples 2 -ErrorAction Stop |
+                Select-Object -Last 1
+            if ($null -eq $Snapshot) { return }
+            $Rows = @($Snapshot.CounterSamples | Where-Object {
+                $_.InstanceName -ne '_Total' -and
+                $_.Path.EndsWith('\% Total Run Time', [StringComparison]::OrdinalIgnoreCase)
+            })
+            if ($Rows.Count -lt 1) { return }
+            $V = @($Rows | ForEach-Object { [double]$_.CookedValue })
+            if (@($V | Where-Object { [double]::IsNaN($_) -or [double]::IsInfinity($_) -or $_ -lt 0 }).Count) { return }
+            $Value = [double](($V | Measure-Object -Average).Average)
+        }
+        'Scheduler' {
+            $Paths = @(Get-Counter -ListSet 'Hyper-V Hypervisor Logical Processor' -ErrorAction Stop).Counter
+            if (-not @($Paths | Where-Object {
+                $_.EndsWith('\Scheduler Local Run List Size', [StringComparison]::OrdinalIgnoreCase)
+            }).Count) { return }
+            $Snapshot = Get-Counter -Counter '\Hyper-V Hypervisor Logical Processor(*)\Scheduler Local Run List Size' -ErrorAction Stop |
+                Select-Object -Last 1
+            if ($null -eq $Snapshot) { return }
+            $Rows = @($Snapshot.CounterSamples | Where-Object {
+                $_.InstanceName -ne '_Total' -and
+                $_.Path.EndsWith('\Scheduler Local Run List Size', [StringComparison]::OrdinalIgnoreCase)
+            })
+            if ($Rows.Count -lt 1) { return }
+            $V = @($Rows | ForEach-Object { [double]$_.CookedValue })
+            if (@($V | Where-Object { [double]::IsNaN($_) -or [double]::IsInfinity($_) -or $_ -lt 0 }).Count) { return }
+            $Value = [double](($V | Measure-Object -Maximum).Maximum)
+        }
+        'Ratio' {
+            $System = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop
+            $LPCount = [int]$System.NumberOfLogicalProcessors
+            if ($LPCount -lt 1) { return }
+            # Use the normal Hyper-V inventory when healthy. If a stale VM
+            # registration makes bulk Get-VM fail, enumerate running VM GUIDs
+            # via WMI and fetch each valid VM independently.
+            try {
+                $Running = @(Get-VM -ErrorAction Stop | Where-Object {
+                    $_.State -eq 'Running'
+                })
+            }
+            catch {
+                $Running = @()
+                $WmiVMs = @(Get-CimInstance -Namespace 'root/virtualization/v2' `
+                    -ClassName Msvm_ComputerSystem `
+                    -Filter "Caption='Virtual Machine'" -ErrorAction Stop)
+                foreach ($Row in $WmiVMs) {
+                    # EnabledState 2 = running. Failed/off/stale registrations
+                    # must not prevent calculating the ratio for healthy VMs.
+                    if ([int]$Row.EnabledState -ne 2) { continue }
+                    $ParsedGuid = [guid]::Empty
+                    if (-not [guid]::TryParse([string]$Row.Name, [ref]$ParsedGuid)) {
+                        return  # Unknown running VM: avoid an inaccurate ratio
+                    }
+                    try {
+                        $Candidate = Get-VM -Id $ParsedGuid -ErrorAction Stop
+                        if ($Candidate.State -eq 'Running') {
+                            $Running += $Candidate
+                        }
+                    }
+                    catch {
+                        # A running VM could not be measured. Do not report an
+                        # understated vCPU allocation as if it were complete.
+                        return
+                    }
+                }
+            }
+            $SumVCPU = 0
+            foreach ($VM in $Running) {
+                $SumVCPU += [int](Get-VMProcessor -VM $VM -ErrorAction Stop).Count
+            }
+            $Value = [double]$SumVCPU / [double]$LPCount
+        }
+        default { return }
+    }
+    if ([double]::IsNaN([double]$Value) -or [double]::IsInfinity([double]$Value) -or $Value -lt 0) { return }
+    $API = New-Object -ComObject 'MOM.ScriptAPI'
+    $Bag = $API.CreatePropertyBag()
+    $Bag.AddValue($Metric, [double]$Value)
+    $Bag
+}
+catch { return }
+</ScriptBody>
+                <Parameters>
+                  <Parameter>
+                    <Name>Mode</Name>
+                    <Value>$Config/Mode$</Value>
+                  </Parameter>
+                </Parameters>
+                <TimeoutSeconds>120</TimeoutSeconds>
+              </ProbeAction>
+            </MemberModules>
+            <Composition>
+              <Node ID="Probe">
+                <Node ID="Scheduler"/>
+              </Node>
+            </Composition>
+          </Composite>
+        </ModuleImplementation>
+        <OutputType>System!System.PropertyBagData</OutputType>
+      </DataSourceModuleType>
+    </ModuleTypes>
+    <MonitorTypes>
+      <UnitMonitorType ID="HyperV.MPE.VMCPU.Aggregation.MonitorType.AverageGuest" Accessibility="Public">
+        <MonitorTypeStates>
+          <MonitorTypeState ID="Healthy" NoDetection="false"/>
+          <MonitorTypeState ID="Warning" NoDetection="false"/>
+          <MonitorTypeState ID="Critical" NoDetection="false"/>
+        </MonitorTypeStates>
+        <Configuration>
+          <xsd:element name="IntervalSeconds" type="xsd:integer"/>
+          <xsd:element name="VMName" type="xsd:string"/>
+          <xsd:element name="VMId" type="xsd:string"/>
+          <xsd:element name="WarningThreshold" type="xsd:double"/>
+          <xsd:element name="CriticalThreshold" type="xsd:double"/>
+          <xsd:element name="ConsecutiveSamples" type="xsd:integer"/>
+        </Configuration>
+        <OverrideableParameters>
+          <OverrideableParameter ID="IntervalSeconds" Selector="$Config/IntervalSeconds$" ParameterType="int"/>
+          <OverrideableParameter ID="WarningThreshold" Selector="$Config/WarningThreshold$" ParameterType="double"/>
+          <OverrideableParameter ID="CriticalThreshold" Selector="$Config/CriticalThreshold$" ParameterType="double"/>
+          <OverrideableParameter ID="ConsecutiveSamples" Selector="$Config/ConsecutiveSamples$" ParameterType="int"/>
+        </OverrideableParameters>
+        <MonitorImplementation>
+          <MemberModules>
+            <DataSource ID="DS" TypeID="HyperV.MPE.VMCPU.Aggregation.DataSource">
+              <IntervalSeconds>$Config/IntervalSeconds$</IntervalSeconds>
+              <VMName>$Config/VMName$</VMName>
+              <VMId>$Config/VMId$</VMId>
+            </DataSource>
+            <ConditionDetection ID="CDHealthy" TypeID="System!System.ExpressionFilter">
+              <Expression>
+                <SimpleExpression>
+                  <ValueExpression>
+                    <XPathQuery Type="Double">Property[@Name='AvgGuest']</XPathQuery>
+                  </ValueExpression>
+                  <Operator>Less</Operator>
+                  <ValueExpression>
+                    <Value Type="Double">$Config/WarningThreshold$</Value>
+                  </ValueExpression>
+                </SimpleExpression>
+              </Expression>
+            </ConditionDetection>
+            <ConditionDetection ID="CDWarning" TypeID="System!System.ExpressionFilter">
+              <Expression>
+                <And>
+                  <Expression>
+                    <SimpleExpression>
+                      <ValueExpression>
+                        <XPathQuery Type="Double">Property[@Name='AvgGuest']</XPathQuery>
+                      </ValueExpression>
+                      <Operator>GreaterEqual</Operator>
+                      <ValueExpression>
+                        <Value Type="Double">$Config/WarningThreshold$</Value>
+                      </ValueExpression>
+                    </SimpleExpression>
+                  </Expression>
+                  <Expression>
+                    <SimpleExpression>
+                      <ValueExpression>
+                        <XPathQuery Type="Double">Property[@Name='AvgGuest']</XPathQuery>
+                      </ValueExpression>
+                      <Operator>Less</Operator>
+                      <ValueExpression>
+                        <Value Type="Double">$Config/CriticalThreshold$</Value>
+                      </ValueExpression>
+                    </SimpleExpression>
+                  </Expression>
+                </And>
+              </Expression>
+              <SuppressionSettings>
+                <MatchCount>$Config/ConsecutiveSamples$</MatchCount>
+                <SampleCount>$Config/ConsecutiveSamples$</SampleCount>
+              </SuppressionSettings>
+            </ConditionDetection>
+            <ConditionDetection ID="CDCritical" TypeID="System!System.ExpressionFilter">
+              <Expression>
+                <SimpleExpression>
+                  <ValueExpression>
+                    <XPathQuery Type="Double">Property[@Name='AvgGuest']</XPathQuery>
+                  </ValueExpression>
+                  <Operator>GreaterEqual</Operator>
+                  <ValueExpression>
+                    <Value Type="Double">$Config/CriticalThreshold$</Value>
+                  </ValueExpression>
+                </SimpleExpression>
+              </Expression>
+              <SuppressionSettings>
+                <MatchCount>$Config/ConsecutiveSamples$</MatchCount>
+                <SampleCount>$Config/ConsecutiveSamples$</SampleCount>
+              </SuppressionSettings>
+            </ConditionDetection>
+          </MemberModules>
+          <RegularDetections>
+            <RegularDetection MonitorTypeStateID="Healthy">
+              <Node ID="CDHealthy">
+                <Node ID="DS"/>
+              </Node>
+            </RegularDetection>
+            <RegularDetection MonitorTypeStateID="Warning">
+              <Node ID="CDWarning">
+                <Node ID="DS"/>
+              </Node>
+            </RegularDetection>
+            <RegularDetection MonitorTypeStateID="Critical">
+              <Node ID="CDCritical">
+                <Node ID="DS"/>
+              </Node>
+            </RegularDetection>
+          </RegularDetections>
+        </MonitorImplementation>
+      </UnitMonitorType>
+      <UnitMonitorType ID="HyperV.MPE.VMCPU.Aggregation.MonitorType.AverageHypervisor" Accessibility="Public">
+        <MonitorTypeStates>
+          <MonitorTypeState ID="Healthy" NoDetection="false"/>
+          <MonitorTypeState ID="Warning" NoDetection="false"/>
+          <MonitorTypeState ID="Critical" NoDetection="false"/>
+        </MonitorTypeStates>
+        <Configuration>
+          <xsd:element name="IntervalSeconds" type="xsd:integer"/>
+          <xsd:element name="VMName" type="xsd:string"/>
+          <xsd:element name="VMId" type="xsd:string"/>
+          <xsd:element name="WarningThreshold" type="xsd:double"/>
+          <xsd:element name="CriticalThreshold" type="xsd:double"/>
+          <xsd:element name="ConsecutiveSamples" type="xsd:integer"/>
+        </Configuration>
+        <OverrideableParameters>
+          <OverrideableParameter ID="IntervalSeconds" Selector="$Config/IntervalSeconds$" ParameterType="int"/>
+          <OverrideableParameter ID="WarningThreshold" Selector="$Config/WarningThreshold$" ParameterType="double"/>
+          <OverrideableParameter ID="CriticalThreshold" Selector="$Config/CriticalThreshold$" ParameterType="double"/>
+          <OverrideableParameter ID="ConsecutiveSamples" Selector="$Config/ConsecutiveSamples$" ParameterType="int"/>
+        </OverrideableParameters>
+        <MonitorImplementation>
+          <MemberModules>
+            <DataSource ID="DS" TypeID="HyperV.MPE.VMCPU.Aggregation.DataSource">
+              <IntervalSeconds>$Config/IntervalSeconds$</IntervalSeconds>
+              <VMName>$Config/VMName$</VMName>
+              <VMId>$Config/VMId$</VMId>
+            </DataSource>
+            <ConditionDetection ID="CDHealthy" TypeID="System!System.ExpressionFilter">
+              <Expression>
+                <SimpleExpression>
+                  <ValueExpression>
+                    <XPathQuery Type="Double">Property[@Name='AvgHypervisor']</XPathQuery>
+                  </ValueExpression>
+                  <Operator>Less</Operator>
+                  <ValueExpression>
+                    <Value Type="Double">$Config/WarningThreshold$</Value>
+                  </ValueExpression>
+                </SimpleExpression>
+              </Expression>
+            </ConditionDetection>
+            <ConditionDetection ID="CDWarning" TypeID="System!System.ExpressionFilter">
+              <Expression>
+                <And>
+                  <Expression>
+                    <SimpleExpression>
+                      <ValueExpression>
+                        <XPathQuery Type="Double">Property[@Name='AvgHypervisor']</XPathQuery>
+                      </ValueExpression>
+                      <Operator>GreaterEqual</Operator>
+                      <ValueExpression>
+                        <Value Type="Double">$Config/WarningThreshold$</Value>
+                      </ValueExpression>
+                    </SimpleExpression>
+                  </Expression>
+                  <Expression>
+                    <SimpleExpression>
+                      <ValueExpression>
+                        <XPathQuery Type="Double">Property[@Name='AvgHypervisor']</XPathQuery>
+                      </ValueExpression>
+                      <Operator>Less</Operator>
+                      <ValueExpression>
+                        <Value Type="Double">$Config/CriticalThreshold$</Value>
+                      </ValueExpression>
+                    </SimpleExpression>
+                  </Expression>
+                </And>
+              </Expression>
+              <SuppressionSettings>
+                <MatchCount>$Config/ConsecutiveSamples$</MatchCount>
+                <SampleCount>$Config/ConsecutiveSamples$</SampleCount>
+              </SuppressionSettings>
+            </ConditionDetection>
+            <ConditionDetection ID="CDCritical" TypeID="System!System.ExpressionFilter">
+              <Expression>
+                <SimpleExpression>
+                  <ValueExpression>
+                    <XPathQuery Type="Double">Property[@Name='AvgHypervisor']</XPathQuery>
+                  </ValueExpression>
+                  <Operator>GreaterEqual</Operator>
+                  <ValueExpression>
+                    <Value Type="Double">$Config/CriticalThreshold$</Value>
+                  </ValueExpression>
+                </SimpleExpression>
+              </Expression>
+              <SuppressionSettings>
+                <MatchCount>$Config/ConsecutiveSamples$</MatchCount>
+                <SampleCount>$Config/ConsecutiveSamples$</SampleCount>
+              </SuppressionSettings>
+            </ConditionDetection>
+          </MemberModules>
+          <RegularDetections>
+            <RegularDetection MonitorTypeStateID="Healthy">
+              <Node ID="CDHealthy">
+                <Node ID="DS"/>
+              </Node>
+            </RegularDetection>
+            <RegularDetection MonitorTypeStateID="Warning">
+              <Node ID="CDWarning">
+                <Node ID="DS"/>
+              </Node>
+            </RegularDetection>
+            <RegularDetection MonitorTypeStateID="Critical">
+              <Node ID="CDCritical">
+                <Node ID="DS"/>
+              </Node>
+            </RegularDetection>
+          </RegularDetections>
+        </MonitorImplementation>
+      </UnitMonitorType>
+      <UnitMonitorType ID="HyperV.MPE.VMCPU.Aggregation.MonitorType.AverageTotal" Accessibility="Public">
+        <MonitorTypeStates>
+          <MonitorTypeState ID="Healthy" NoDetection="false"/>
+          <MonitorTypeState ID="Warning" NoDetection="false"/>
+          <MonitorTypeState ID="Critical" NoDetection="false"/>
+        </MonitorTypeStates>
+        <Configuration>
+          <xsd:element name="IntervalSeconds" type="xsd:integer"/>
+          <xsd:element name="VMName" type="xsd:string"/>
+          <xsd:element name="VMId" type="xsd:string"/>
+          <xsd:element name="WarningThreshold" type="xsd:double"/>
+          <xsd:element name="CriticalThreshold" type="xsd:double"/>
+          <xsd:element name="ConsecutiveSamples" type="xsd:integer"/>
+        </Configuration>
+        <OverrideableParameters>
+          <OverrideableParameter ID="IntervalSeconds" Selector="$Config/IntervalSeconds$" ParameterType="int"/>
+          <OverrideableParameter ID="WarningThreshold" Selector="$Config/WarningThreshold$" ParameterType="double"/>
+          <OverrideableParameter ID="CriticalThreshold" Selector="$Config/CriticalThreshold$" ParameterType="double"/>
+          <OverrideableParameter ID="ConsecutiveSamples" Selector="$Config/ConsecutiveSamples$" ParameterType="int"/>
+        </OverrideableParameters>
+        <MonitorImplementation>
+          <MemberModules>
+            <DataSource ID="DS" TypeID="HyperV.MPE.VMCPU.Aggregation.DataSource">
+              <IntervalSeconds>$Config/IntervalSeconds$</IntervalSeconds>
+              <VMName>$Config/VMName$</VMName>
+              <VMId>$Config/VMId$</VMId>
+            </DataSource>
+            <ConditionDetection ID="CDHealthy" TypeID="System!System.ExpressionFilter">
+              <Expression>
+                <SimpleExpression>
+                  <ValueExpression>
+                    <XPathQuery Type="Double">Property[@Name='AvgTotal']</XPathQuery>
+                  </ValueExpression>
+                  <Operator>Less</Operator>
+                  <ValueExpression>
+                    <Value Type="Double">$Config/WarningThreshold$</Value>
+                  </ValueExpression>
+                </SimpleExpression>
+              </Expression>
+            </ConditionDetection>
+            <ConditionDetection ID="CDWarning" TypeID="System!System.ExpressionFilter">
+              <Expression>
+                <And>
+                  <Expression>
+                    <SimpleExpression>
+                      <ValueExpression>
+                        <XPathQuery Type="Double">Property[@Name='AvgTotal']</XPathQuery>
+                      </ValueExpression>
+                      <Operator>GreaterEqual</Operator>
+                      <ValueExpression>
+                        <Value Type="Double">$Config/WarningThreshold$</Value>
+                      </ValueExpression>
+                    </SimpleExpression>
+                  </Expression>
+                  <Expression>
+                    <SimpleExpression>
+                      <ValueExpression>
+                        <XPathQuery Type="Double">Property[@Name='AvgTotal']</XPathQuery>
+                      </ValueExpression>
+                      <Operator>Less</Operator>
+                      <ValueExpression>
+                        <Value Type="Double">$Config/CriticalThreshold$</Value>
+                      </ValueExpression>
+                    </SimpleExpression>
+                  </Expression>
+                </And>
+              </Expression>
+              <SuppressionSettings>
+                <MatchCount>$Config/ConsecutiveSamples$</MatchCount>
+                <SampleCount>$Config/ConsecutiveSamples$</SampleCount>
+              </SuppressionSettings>
+            </ConditionDetection>
+            <ConditionDetection ID="CDCritical" TypeID="System!System.ExpressionFilter">
+              <Expression>
+                <SimpleExpression>
+                  <ValueExpression>
+                    <XPathQuery Type="Double">Property[@Name='AvgTotal']</XPathQuery>
+                  </ValueExpression>
+                  <Operator>GreaterEqual</Operator>
+                  <ValueExpression>
+                    <Value Type="Double">$Config/CriticalThreshold$</Value>
+                  </ValueExpression>
+                </SimpleExpression>
+              </Expression>
+              <SuppressionSettings>
+                <MatchCount>$Config/ConsecutiveSamples$</MatchCount>
+                <SampleCount>$Config/ConsecutiveSamples$</SampleCount>
+              </SuppressionSettings>
+            </ConditionDetection>
+          </MemberModules>
+          <RegularDetections>
+            <RegularDetection MonitorTypeStateID="Healthy">
+              <Node ID="CDHealthy">
+                <Node ID="DS"/>
+              </Node>
+            </RegularDetection>
+            <RegularDetection MonitorTypeStateID="Warning">
+              <Node ID="CDWarning">
+                <Node ID="DS"/>
+              </Node>
+            </RegularDetection>
+            <RegularDetection MonitorTypeStateID="Critical">
+              <Node ID="CDCritical">
+                <Node ID="DS"/>
+              </Node>
+            </RegularDetection>
+          </RegularDetections>
+        </MonitorImplementation>
+      </UnitMonitorType>
+      <UnitMonitorType ID="HyperV.MPE.VMCPU.Aggregation.MonitorType.MaximumTotal" Accessibility="Public">
+        <MonitorTypeStates>
+          <MonitorTypeState ID="Healthy" NoDetection="false"/>
+          <MonitorTypeState ID="Warning" NoDetection="false"/>
+          <MonitorTypeState ID="Critical" NoDetection="false"/>
+        </MonitorTypeStates>
+        <Configuration>
+          <xsd:element name="IntervalSeconds" type="xsd:integer"/>
+          <xsd:element name="VMName" type="xsd:string"/>
+          <xsd:element name="VMId" type="xsd:string"/>
+          <xsd:element name="WarningThreshold" type="xsd:double"/>
+          <xsd:element name="CriticalThreshold" type="xsd:double"/>
+          <xsd:element name="ConsecutiveSamples" type="xsd:integer"/>
+        </Configuration>
+        <OverrideableParameters>
+          <OverrideableParameter ID="IntervalSeconds" Selector="$Config/IntervalSeconds$" ParameterType="int"/>
+          <OverrideableParameter ID="WarningThreshold" Selector="$Config/WarningThreshold$" ParameterType="double"/>
+          <OverrideableParameter ID="CriticalThreshold" Selector="$Config/CriticalThreshold$" ParameterType="double"/>
+          <OverrideableParameter ID="ConsecutiveSamples" Selector="$Config/ConsecutiveSamples$" ParameterType="int"/>
+        </OverrideableParameters>
+        <MonitorImplementation>
+          <MemberModules>
+            <DataSource ID="DS" TypeID="HyperV.MPE.VMCPU.Aggregation.DataSource">
+              <IntervalSeconds>$Config/IntervalSeconds$</IntervalSeconds>
+              <VMName>$Config/VMName$</VMName>
+              <VMId>$Config/VMId$</VMId>
+            </DataSource>
+            <ConditionDetection ID="CDHealthy" TypeID="System!System.ExpressionFilter">
+              <Expression>
+                <SimpleExpression>
+                  <ValueExpression>
+                    <XPathQuery Type="Double">Property[@Name='MaxTotal']</XPathQuery>
+                  </ValueExpression>
+                  <Operator>Less</Operator>
+                  <ValueExpression>
+                    <Value Type="Double">$Config/WarningThreshold$</Value>
+                  </ValueExpression>
+                </SimpleExpression>
+              </Expression>
+            </ConditionDetection>
+            <ConditionDetection ID="CDWarning" TypeID="System!System.ExpressionFilter">
+              <Expression>
+                <And>
+                  <Expression>
+                    <SimpleExpression>
+                      <ValueExpression>
+                        <XPathQuery Type="Double">Property[@Name='MaxTotal']</XPathQuery>
+                      </ValueExpression>
+                      <Operator>GreaterEqual</Operator>
+                      <ValueExpression>
+                        <Value Type="Double">$Config/WarningThreshold$</Value>
+                      </ValueExpression>
+                    </SimpleExpression>
+                  </Expression>
+                  <Expression>
+                    <SimpleExpression>
+                      <ValueExpression>
+                        <XPathQuery Type="Double">Property[@Name='MaxTotal']</XPathQuery>
+                      </ValueExpression>
+                      <Operator>Less</Operator>
+                      <ValueExpression>
+                        <Value Type="Double">$Config/CriticalThreshold$</Value>
+                      </ValueExpression>
+                    </SimpleExpression>
+                  </Expression>
+                </And>
+              </Expression>
+              <SuppressionSettings>
+                <MatchCount>$Config/ConsecutiveSamples$</MatchCount>
+                <SampleCount>$Config/ConsecutiveSamples$</SampleCount>
+              </SuppressionSettings>
+            </ConditionDetection>
+            <ConditionDetection ID="CDCritical" TypeID="System!System.ExpressionFilter">
+              <Expression>
+                <SimpleExpression>
+                  <ValueExpression>
+                    <XPathQuery Type="Double">Property[@Name='MaxTotal']</XPathQuery>
+                  </ValueExpression>
+                  <Operator>GreaterEqual</Operator>
+                  <ValueExpression>
+                    <Value Type="Double">$Config/CriticalThreshold$</Value>
+                  </ValueExpression>
+                </SimpleExpression>
+              </Expression>
+              <SuppressionSettings>
+                <MatchCount>$Config/ConsecutiveSamples$</MatchCount>
+                <SampleCount>$Config/ConsecutiveSamples$</SampleCount>
+              </SuppressionSettings>
+            </ConditionDetection>
+          </MemberModules>
+          <RegularDetections>
+            <RegularDetection MonitorTypeStateID="Healthy">
+              <Node ID="CDHealthy">
+                <Node ID="DS"/>
+              </Node>
+            </RegularDetection>
+            <RegularDetection MonitorTypeStateID="Warning">
+              <Node ID="CDWarning">
+                <Node ID="DS"/>
+              </Node>
+            </RegularDetection>
+            <RegularDetection MonitorTypeStateID="Critical">
+              <Node ID="CDCritical">
+                <Node ID="DS"/>
+              </Node>
+            </RegularDetection>
+          </RegularDetections>
+        </MonitorImplementation>
+      </UnitMonitorType>
+      <UnitMonitorType ID="HyperV.MPE.VMCPU.Aggregation.MonitorType.SummedTotal" Accessibility="Public">
+        <MonitorTypeStates>
+          <MonitorTypeState ID="Healthy" NoDetection="false"/>
+          <MonitorTypeState ID="Warning" NoDetection="false"/>
+          <MonitorTypeState ID="Critical" NoDetection="false"/>
+        </MonitorTypeStates>
+        <Configuration>
+          <xsd:element name="IntervalSeconds" type="xsd:integer"/>
+          <xsd:element name="VMName" type="xsd:string"/>
+          <xsd:element name="VMId" type="xsd:string"/>
+          <xsd:element name="WarningThreshold" type="xsd:double"/>
+          <xsd:element name="CriticalThreshold" type="xsd:double"/>
+          <xsd:element name="ConsecutiveSamples" type="xsd:integer"/>
+        </Configuration>
+        <OverrideableParameters>
+          <OverrideableParameter ID="IntervalSeconds" Selector="$Config/IntervalSeconds$" ParameterType="int"/>
+          <OverrideableParameter ID="WarningThreshold" Selector="$Config/WarningThreshold$" ParameterType="double"/>
+          <OverrideableParameter ID="CriticalThreshold" Selector="$Config/CriticalThreshold$" ParameterType="double"/>
+          <OverrideableParameter ID="ConsecutiveSamples" Selector="$Config/ConsecutiveSamples$" ParameterType="int"/>
+        </OverrideableParameters>
+        <MonitorImplementation>
+          <MemberModules>
+            <DataSource ID="DS" TypeID="HyperV.MPE.VMCPU.Aggregation.DataSource">
+              <IntervalSeconds>$Config/IntervalSeconds$</IntervalSeconds>
+              <VMName>$Config/VMName$</VMName>
+              <VMId>$Config/VMId$</VMId>
+            </DataSource>
+            <ConditionDetection ID="CDHealthy" TypeID="System!System.ExpressionFilter">
+              <Expression>
+                <SimpleExpression>
+                  <ValueExpression>
+                    <XPathQuery Type="Double">Property[@Name='SumTotal']</XPathQuery>
+                  </ValueExpression>
+                  <Operator>Less</Operator>
+                  <ValueExpression>
+                    <Value Type="Double">$Config/WarningThreshold$</Value>
+                  </ValueExpression>
+                </SimpleExpression>
+              </Expression>
+            </ConditionDetection>
+            <ConditionDetection ID="CDWarning" TypeID="System!System.ExpressionFilter">
+              <Expression>
+                <And>
+                  <Expression>
+                    <SimpleExpression>
+                      <ValueExpression>
+                        <XPathQuery Type="Double">Property[@Name='SumTotal']</XPathQuery>
+                      </ValueExpression>
+                      <Operator>GreaterEqual</Operator>
+                      <ValueExpression>
+                        <Value Type="Double">$Config/WarningThreshold$</Value>
+                      </ValueExpression>
+                    </SimpleExpression>
+                  </Expression>
+                  <Expression>
+                    <SimpleExpression>
+                      <ValueExpression>
+                        <XPathQuery Type="Double">Property[@Name='SumTotal']</XPathQuery>
+                      </ValueExpression>
+                      <Operator>Less</Operator>
+                      <ValueExpression>
+                        <Value Type="Double">$Config/CriticalThreshold$</Value>
+                      </ValueExpression>
+                    </SimpleExpression>
+                  </Expression>
+                </And>
+              </Expression>
+              <SuppressionSettings>
+                <MatchCount>$Config/ConsecutiveSamples$</MatchCount>
+                <SampleCount>$Config/ConsecutiveSamples$</SampleCount>
+              </SuppressionSettings>
+            </ConditionDetection>
+            <ConditionDetection ID="CDCritical" TypeID="System!System.ExpressionFilter">
+              <Expression>
+                <SimpleExpression>
+                  <ValueExpression>
+                    <XPathQuery Type="Double">Property[@Name='SumTotal']</XPathQuery>
+                  </ValueExpression>
+                  <Operator>GreaterEqual</Operator>
+                  <ValueExpression>
+                    <Value Type="Double">$Config/CriticalThreshold$</Value>
+                  </ValueExpression>
+                </SimpleExpression>
+              </Expression>
+              <SuppressionSettings>
+                <MatchCount>$Config/ConsecutiveSamples$</MatchCount>
+                <SampleCount>$Config/ConsecutiveSamples$</SampleCount>
+              </SuppressionSettings>
+            </ConditionDetection>
+          </MemberModules>
+          <RegularDetections>
+            <RegularDetection MonitorTypeStateID="Healthy">
+              <Node ID="CDHealthy">
+                <Node ID="DS"/>
+              </Node>
+            </RegularDetection>
+            <RegularDetection MonitorTypeStateID="Warning">
+              <Node ID="CDWarning">
+                <Node ID="DS"/>
+              </Node>
+            </RegularDetection>
+            <RegularDetection MonitorTypeStateID="Critical">
+              <Node ID="CDCritical">
+                <Node ID="DS"/>
+              </Node>
+            </RegularDetection>
+          </RegularDetections>
+        </MonitorImplementation>
+      </UnitMonitorType>
+      <UnitMonitorType ID="HyperV.MPE.VMCPU.Aggregation.MonitorType.VM.AverageWait" Accessibility="Public">
+        <MonitorTypeStates>
+          <MonitorTypeState ID="Healthy" NoDetection="false"/>
+          <MonitorTypeState ID="Warning" NoDetection="false"/>
+          <MonitorTypeState ID="Critical" NoDetection="false"/>
+        </MonitorTypeStates>
+        <Configuration>
+          <xsd:element name="IntervalSeconds" type="xsd:integer"/>
+          <xsd:element name="VMName" type="xsd:string"/>
+          <xsd:element name="VMId" type="xsd:string"/>
+          <xsd:element name="Mode" type="xsd:string"/>
+          <xsd:element name="WarningThreshold" type="xsd:double"/>
+          <xsd:element name="CriticalThreshold" type="xsd:double"/>
+          <xsd:element name="ConsecutiveSamples" type="xsd:integer"/>
+        </Configuration>
+        <OverrideableParameters>
+          <OverrideableParameter ID="IntervalSeconds" Selector="$Config/IntervalSeconds$" ParameterType="int"/>
+          <OverrideableParameter ID="WarningThreshold" Selector="$Config/WarningThreshold$" ParameterType="double"/>
+          <OverrideableParameter ID="CriticalThreshold" Selector="$Config/CriticalThreshold$" ParameterType="double"/>
+          <OverrideableParameter ID="ConsecutiveSamples" Selector="$Config/ConsecutiveSamples$" ParameterType="int"/>
+        </OverrideableParameters>
+        <MonitorImplementation>
+          <MemberModules>
+            <DataSource ID="DS" TypeID="HyperV.MPE.VMCPU.Aggregation.Scheduling.DataSource">
+              <IntervalSeconds>$Config/IntervalSeconds$</IntervalSeconds>
+              <VMName>$Config/VMName$</VMName>
+              <VMId>$Config/VMId$</VMId>
+              <Mode>$Config/Mode$</Mode>
+            </DataSource>
+            <ConditionDetection ID="CDHealthy" TypeID="System!System.ExpressionFilter">
+              <Expression>
+                <SimpleExpression>
+                  <ValueExpression>
+                    <XPathQuery Type="Double">Property[@Name='AvgWait']</XPathQuery>
+                  </ValueExpression>
+                  <Operator>Less</Operator>
+                  <ValueExpression>
+                    <Value Type="Double">$Config/WarningThreshold$</Value>
+                  </ValueExpression>
+                </SimpleExpression>
+              </Expression>
+            </ConditionDetection>
+            <ConditionDetection ID="CDWarning" TypeID="System!System.ExpressionFilter">
+              <Expression>
+                <And>
+                  <Expression>
+                    <SimpleExpression>
+                      <ValueExpression>
+                        <XPathQuery Type="Double">Property[@Name='AvgWait']</XPathQuery>
+                      </ValueExpression>
+                      <Operator>GreaterEqual</Operator>
+                      <ValueExpression>
+                        <Value Type="Double">$Config/WarningThreshold$</Value>
+                      </ValueExpression>
+                    </SimpleExpression>
+                  </Expression>
+                  <Expression>
+                    <SimpleExpression>
+                      <ValueExpression>
+                        <XPathQuery Type="Double">Property[@Name='AvgWait']</XPathQuery>
+                      </ValueExpression>
+                      <Operator>Less</Operator>
+                      <ValueExpression>
+                        <Value Type="Double">$Config/CriticalThreshold$</Value>
+                      </ValueExpression>
+                    </SimpleExpression>
+                  </Expression>
+                </And>
+              </Expression>
+              <SuppressionSettings>
+                <MatchCount>$Config/ConsecutiveSamples$</MatchCount>
+                <SampleCount>$Config/ConsecutiveSamples$</SampleCount>
+              </SuppressionSettings>
+            </ConditionDetection>
+            <ConditionDetection ID="CDCritical" TypeID="System!System.ExpressionFilter">
+              <Expression>
+                <SimpleExpression>
+                  <ValueExpression>
+                    <XPathQuery Type="Double">Property[@Name='AvgWait']</XPathQuery>
+                  </ValueExpression>
+                  <Operator>GreaterEqual</Operator>
+                  <ValueExpression>
+                    <Value Type="Double">$Config/CriticalThreshold$</Value>
+                  </ValueExpression>
+                </SimpleExpression>
+              </Expression>
+              <SuppressionSettings>
+                <MatchCount>$Config/ConsecutiveSamples$</MatchCount>
+                <SampleCount>$Config/ConsecutiveSamples$</SampleCount>
+              </SuppressionSettings>
+            </ConditionDetection>
+          </MemberModules>
+          <RegularDetections>
+            <RegularDetection MonitorTypeStateID="Healthy">
+              <Node ID="CDHealthy">
+                <Node ID="DS"/>
+              </Node>
+            </RegularDetection>
+            <RegularDetection MonitorTypeStateID="Warning">
+              <Node ID="CDWarning">
+                <Node ID="DS"/>
+              </Node>
+            </RegularDetection>
+            <RegularDetection MonitorTypeStateID="Critical">
+              <Node ID="CDCritical">
+                <Node ID="DS"/>
+              </Node>
+            </RegularDetection>
+          </RegularDetections>
+        </MonitorImplementation>
+      </UnitMonitorType>
+      <UnitMonitorType ID="HyperV.MPE.VMCPU.Aggregation.MonitorType.VM.MaximumWait" Accessibility="Public">
+        <MonitorTypeStates>
+          <MonitorTypeState ID="Healthy" NoDetection="false"/>
+          <MonitorTypeState ID="Warning" NoDetection="false"/>
+          <MonitorTypeState ID="Critical" NoDetection="false"/>
+        </MonitorTypeStates>
+        <Configuration>
+          <xsd:element name="IntervalSeconds" type="xsd:integer"/>
+          <xsd:element name="VMName" type="xsd:string"/>
+          <xsd:element name="VMId" type="xsd:string"/>
+          <xsd:element name="Mode" type="xsd:string"/>
+          <xsd:element name="WarningThreshold" type="xsd:double"/>
+          <xsd:element name="CriticalThreshold" type="xsd:double"/>
+          <xsd:element name="ConsecutiveSamples" type="xsd:integer"/>
+        </Configuration>
+        <OverrideableParameters>
+          <OverrideableParameter ID="IntervalSeconds" Selector="$Config/IntervalSeconds$" ParameterType="int"/>
+          <OverrideableParameter ID="WarningThreshold" Selector="$Config/WarningThreshold$" ParameterType="double"/>
+          <OverrideableParameter ID="CriticalThreshold" Selector="$Config/CriticalThreshold$" ParameterType="double"/>
+          <OverrideableParameter ID="ConsecutiveSamples" Selector="$Config/ConsecutiveSamples$" ParameterType="int"/>
+        </OverrideableParameters>
+        <MonitorImplementation>
+          <MemberModules>
+            <DataSource ID="DS" TypeID="HyperV.MPE.VMCPU.Aggregation.Scheduling.DataSource">
+              <IntervalSeconds>$Config/IntervalSeconds$</IntervalSeconds>
+              <VMName>$Config/VMName$</VMName>
+              <VMId>$Config/VMId$</VMId>
+              <Mode>$Config/Mode$</Mode>
+            </DataSource>
+            <ConditionDetection ID="CDHealthy" TypeID="System!System.ExpressionFilter">
+              <Expression>
+                <SimpleExpression>
+                  <ValueExpression>
+                    <XPathQuery Type="Double">Property[@Name='MaxWait']</XPathQuery>
+                  </ValueExpression>
+                  <Operator>Less</Operator>
+                  <ValueExpression>
+                    <Value Type="Double">$Config/WarningThreshold$</Value>
+                  </ValueExpression>
+                </SimpleExpression>
+              </Expression>
+            </ConditionDetection>
+            <ConditionDetection ID="CDWarning" TypeID="System!System.ExpressionFilter">
+              <Expression>
+                <And>
+                  <Expression>
+                    <SimpleExpression>
+                      <ValueExpression>
+                        <XPathQuery Type="Double">Property[@Name='MaxWait']</XPathQuery>
+                      </ValueExpression>
+                      <Operator>GreaterEqual</Operator>
+                      <ValueExpression>
+                        <Value Type="Double">$Config/WarningThreshold$</Value>
+                      </ValueExpression>
+                    </SimpleExpression>
+                  </Expression>
+                  <Expression>
+                    <SimpleExpression>
+                      <ValueExpression>
+                        <XPathQuery Type="Double">Property[@Name='MaxWait']</XPathQuery>
+                      </ValueExpression>
+                      <Operator>Less</Operator>
+                      <ValueExpression>
+                        <Value Type="Double">$Config/CriticalThreshold$</Value>
+                      </ValueExpression>
+                    </SimpleExpression>
+                  </Expression>
+                </And>
+              </Expression>
+              <SuppressionSettings>
+                <MatchCount>$Config/ConsecutiveSamples$</MatchCount>
+                <SampleCount>$Config/ConsecutiveSamples$</SampleCount>
+              </SuppressionSettings>
+            </ConditionDetection>
+            <ConditionDetection ID="CDCritical" TypeID="System!System.ExpressionFilter">
+              <Expression>
+                <SimpleExpression>
+                  <ValueExpression>
+                    <XPathQuery Type="Double">Property[@Name='MaxWait']</XPathQuery>
+                  </ValueExpression>
+                  <Operator>GreaterEqual</Operator>
+                  <ValueExpression>
+                    <Value Type="Double">$Config/CriticalThreshold$</Value>
+                  </ValueExpression>
+                </SimpleExpression>
+              </Expression>
+              <SuppressionSettings>
+                <MatchCount>$Config/ConsecutiveSamples$</MatchCount>
+                <SampleCount>$Config/ConsecutiveSamples$</SampleCount>
+              </SuppressionSettings>
+            </ConditionDetection>
+          </MemberModules>
+          <RegularDetections>
+            <RegularDetection MonitorTypeStateID="Healthy">
+              <Node ID="CDHealthy">
+                <Node ID="DS"/>
+              </Node>
+            </RegularDetection>
+            <RegularDetection MonitorTypeStateID="Warning">
+              <Node ID="CDWarning">
+                <Node ID="DS"/>
+              </Node>
+            </RegularDetection>
+            <RegularDetection MonitorTypeStateID="Critical">
+              <Node ID="CDCritical">
+                <Node ID="DS"/>
+              </Node>
+            </RegularDetection>
+          </RegularDetections>
+        </MonitorImplementation>
+      </UnitMonitorType>
+      <UnitMonitorType ID="HyperV.MPE.VMCPU.Aggregation.MonitorType.VM.DispatchRate" Accessibility="Public">
+        <MonitorTypeStates>
+          <MonitorTypeState ID="Healthy" NoDetection="false"/>
+          <MonitorTypeState ID="Warning" NoDetection="false"/>
+          <MonitorTypeState ID="Critical" NoDetection="false"/>
+        </MonitorTypeStates>
+        <Configuration>
+          <xsd:element name="IntervalSeconds" type="xsd:integer"/>
+          <xsd:element name="VMName" type="xsd:string"/>
+          <xsd:element name="VMId" type="xsd:string"/>
+          <xsd:element name="Mode" type="xsd:string"/>
+          <xsd:element name="WarningThreshold" type="xsd:double"/>
+          <xsd:element name="CriticalThreshold" type="xsd:double"/>
+          <xsd:element name="ConsecutiveSamples" type="xsd:integer"/>
+        </Configuration>
+        <OverrideableParameters>
+          <OverrideableParameter ID="IntervalSeconds" Selector="$Config/IntervalSeconds$" ParameterType="int"/>
+          <OverrideableParameter ID="WarningThreshold" Selector="$Config/WarningThreshold$" ParameterType="double"/>
+          <OverrideableParameter ID="CriticalThreshold" Selector="$Config/CriticalThreshold$" ParameterType="double"/>
+          <OverrideableParameter ID="ConsecutiveSamples" Selector="$Config/ConsecutiveSamples$" ParameterType="int"/>
+        </OverrideableParameters>
+        <MonitorImplementation>
+          <MemberModules>
+            <DataSource ID="DS" TypeID="HyperV.MPE.VMCPU.Aggregation.Scheduling.DataSource">
+              <IntervalSeconds>$Config/IntervalSeconds$</IntervalSeconds>
+              <VMName>$Config/VMName$</VMName>
+              <VMId>$Config/VMId$</VMId>
+              <Mode>$Config/Mode$</Mode>
+            </DataSource>
+            <ConditionDetection ID="CDHealthy" TypeID="System!System.ExpressionFilter">
+              <Expression>
+                <SimpleExpression>
+                  <ValueExpression>
+                    <XPathQuery Type="Double">Property[@Name='SumDispatch']</XPathQuery>
+                  </ValueExpression>
+                  <Operator>Less</Operator>
+                  <ValueExpression>
+                    <Value Type="Double">$Config/WarningThreshold$</Value>
+                  </ValueExpression>
+                </SimpleExpression>
+              </Expression>
+            </ConditionDetection>
+            <ConditionDetection ID="CDWarning" TypeID="System!System.ExpressionFilter">
+              <Expression>
+                <And>
+                  <Expression>
+                    <SimpleExpression>
+                      <ValueExpression>
+                        <XPathQuery Type="Double">Property[@Name='SumDispatch']</XPathQuery>
+                      </ValueExpression>
+                      <Operator>GreaterEqual</Operator>
+                      <ValueExpression>
+                        <Value Type="Double">$Config/WarningThreshold$</Value>
+                      </ValueExpression>
+                    </SimpleExpression>
+                  </Expression>
+                  <Expression>
+                    <SimpleExpression>
+                      <ValueExpression>
+                        <XPathQuery Type="Double">Property[@Name='SumDispatch']</XPathQuery>
+                      </ValueExpression>
+                      <Operator>Less</Operator>
+                      <ValueExpression>
+                        <Value Type="Double">$Config/CriticalThreshold$</Value>
+                      </ValueExpression>
+                    </SimpleExpression>
+                  </Expression>
+                </And>
+              </Expression>
+              <SuppressionSettings>
+                <MatchCount>$Config/ConsecutiveSamples$</MatchCount>
+                <SampleCount>$Config/ConsecutiveSamples$</SampleCount>
+              </SuppressionSettings>
+            </ConditionDetection>
+            <ConditionDetection ID="CDCritical" TypeID="System!System.ExpressionFilter">
+              <Expression>
+                <SimpleExpression>
+                  <ValueExpression>
+                    <XPathQuery Type="Double">Property[@Name='SumDispatch']</XPathQuery>
+                  </ValueExpression>
+                  <Operator>GreaterEqual</Operator>
+                  <ValueExpression>
+                    <Value Type="Double">$Config/CriticalThreshold$</Value>
+                  </ValueExpression>
+                </SimpleExpression>
+              </Expression>
+              <SuppressionSettings>
+                <MatchCount>$Config/ConsecutiveSamples$</MatchCount>
+                <SampleCount>$Config/ConsecutiveSamples$</SampleCount>
+              </SuppressionSettings>
+            </ConditionDetection>
+          </MemberModules>
+          <RegularDetections>
+            <RegularDetection MonitorTypeStateID="Healthy">
+              <Node ID="CDHealthy">
+                <Node ID="DS"/>
+              </Node>
+            </RegularDetection>
+            <RegularDetection MonitorTypeStateID="Warning">
+              <Node ID="CDWarning">
+                <Node ID="DS"/>
+              </Node>
+            </RegularDetection>
+            <RegularDetection MonitorTypeStateID="Critical">
+              <Node ID="CDCritical">
+                <Node ID="DS"/>
+              </Node>
+            </RegularDetection>
+          </RegularDetections>
+        </MonitorImplementation>
+      </UnitMonitorType>
+      <UnitMonitorType ID="HyperV.MPE.VMCPU.Aggregation.MonitorType.VM.Contention" Accessibility="Public">
+        <MonitorTypeStates>
+          <MonitorTypeState ID="Healthy" NoDetection="false"/>
+          <MonitorTypeState ID="Warning" NoDetection="false"/>
+          <MonitorTypeState ID="Critical" NoDetection="false"/>
+        </MonitorTypeStates>
+        <Configuration>
+          <xsd:element name="IntervalSeconds" type="xsd:integer"/>
+          <xsd:element name="VMName" type="xsd:string"/>
+          <xsd:element name="VMId" type="xsd:string"/>
+          <xsd:element name="Mode" type="xsd:string"/>
+          <xsd:element name="WarningThreshold" type="xsd:double"/>
+          <xsd:element name="CriticalThreshold" type="xsd:double"/>
+          <xsd:element name="ConsecutiveSamples" type="xsd:integer"/>
+        </Configuration>
+        <OverrideableParameters>
+          <OverrideableParameter ID="IntervalSeconds" Selector="$Config/IntervalSeconds$" ParameterType="int"/>
+          <OverrideableParameter ID="WarningThreshold" Selector="$Config/WarningThreshold$" ParameterType="double"/>
+          <OverrideableParameter ID="CriticalThreshold" Selector="$Config/CriticalThreshold$" ParameterType="double"/>
+          <OverrideableParameter ID="ConsecutiveSamples" Selector="$Config/ConsecutiveSamples$" ParameterType="int"/>
+        </OverrideableParameters>
+        <MonitorImplementation>
+          <MemberModules>
+            <DataSource ID="DS" TypeID="HyperV.MPE.VMCPU.Aggregation.Scheduling.DataSource">
+              <IntervalSeconds>$Config/IntervalSeconds$</IntervalSeconds>
+              <VMName>$Config/VMName$</VMName>
+              <VMId>$Config/VMId$</VMId>
+              <Mode>$Config/Mode$</Mode>
+            </DataSource>
+            <ConditionDetection ID="CDHealthy" TypeID="System!System.ExpressionFilter">
+              <Expression>
+                <SimpleExpression>
+                  <ValueExpression>
+                    <XPathQuery Type="Double">Property[@Name='AvgContention']</XPathQuery>
+                  </ValueExpression>
+                  <Operator>Less</Operator>
+                  <ValueExpression>
+                    <Value Type="Double">$Config/WarningThreshold$</Value>
+                  </ValueExpression>
+                </SimpleExpression>
+              </Expression>
+            </ConditionDetection>
+            <ConditionDetection ID="CDWarning" TypeID="System!System.ExpressionFilter">
+              <Expression>
+                <And>
+                  <Expression>
+                    <SimpleExpression>
+                      <ValueExpression>
+                        <XPathQuery Type="Double">Property[@Name='AvgContention']</XPathQuery>
+                      </ValueExpression>
+                      <Operator>GreaterEqual</Operator>
+                      <ValueExpression>
+                        <Value Type="Double">$Config/WarningThreshold$</Value>
+                      </ValueExpression>
+                    </SimpleExpression>
+                  </Expression>
+                  <Expression>
+                    <SimpleExpression>
+                      <ValueExpression>
+                        <XPathQuery Type="Double">Property[@Name='AvgContention']</XPathQuery>
+                      </ValueExpression>
+                      <Operator>Less</Operator>
+                      <ValueExpression>
+                        <Value Type="Double">$Config/CriticalThreshold$</Value>
+                      </ValueExpression>
+                    </SimpleExpression>
+                  </Expression>
+                </And>
+              </Expression>
+              <SuppressionSettings>
+                <MatchCount>$Config/ConsecutiveSamples$</MatchCount>
+                <SampleCount>$Config/ConsecutiveSamples$</SampleCount>
+              </SuppressionSettings>
+            </ConditionDetection>
+            <ConditionDetection ID="CDCritical" TypeID="System!System.ExpressionFilter">
+              <Expression>
+                <SimpleExpression>
+                  <ValueExpression>
+                    <XPathQuery Type="Double">Property[@Name='AvgContention']</XPathQuery>
+                  </ValueExpression>
+                  <Operator>GreaterEqual</Operator>
+                  <ValueExpression>
+                    <Value Type="Double">$Config/CriticalThreshold$</Value>
+                  </ValueExpression>
+                </SimpleExpression>
+              </Expression>
+              <SuppressionSettings>
+                <MatchCount>$Config/ConsecutiveSamples$</MatchCount>
+                <SampleCount>$Config/ConsecutiveSamples$</SampleCount>
+              </SuppressionSettings>
+            </ConditionDetection>
+          </MemberModules>
+          <RegularDetections>
+            <RegularDetection MonitorTypeStateID="Healthy">
+              <Node ID="CDHealthy">
+                <Node ID="DS"/>
+              </Node>
+            </RegularDetection>
+            <RegularDetection MonitorTypeStateID="Warning">
+              <Node ID="CDWarning">
+                <Node ID="DS"/>
+              </Node>
+            </RegularDetection>
+            <RegularDetection MonitorTypeStateID="Critical">
+              <Node ID="CDCritical">
+                <Node ID="DS"/>
+              </Node>
+            </RegularDetection>
+          </RegularDetections>
+        </MonitorImplementation>
+      </UnitMonitorType>
+      <UnitMonitorType ID="HyperV.MPE.VMCPU.Aggregation.MonitorType.VM.Wake" Accessibility="Public">
+        <MonitorTypeStates>
+          <MonitorTypeState ID="Healthy" NoDetection="false"/>
+          <MonitorTypeState ID="Warning" NoDetection="false"/>
+          <MonitorTypeState ID="Critical" NoDetection="false"/>
+        </MonitorTypeStates>
+        <Configuration>
+          <xsd:element name="IntervalSeconds" type="xsd:integer"/>
+          <xsd:element name="VMName" type="xsd:string"/>
+          <xsd:element name="VMId" type="xsd:string"/>
+          <xsd:element name="Mode" type="xsd:string"/>
+          <xsd:element name="WarningThreshold" type="xsd:double"/>
+          <xsd:element name="CriticalThreshold" type="xsd:double"/>
+          <xsd:element name="ConsecutiveSamples" type="xsd:integer"/>
+        </Configuration>
+        <OverrideableParameters>
+          <OverrideableParameter ID="IntervalSeconds" Selector="$Config/IntervalSeconds$" ParameterType="int"/>
+          <OverrideableParameter ID="WarningThreshold" Selector="$Config/WarningThreshold$" ParameterType="double"/>
+          <OverrideableParameter ID="CriticalThreshold" Selector="$Config/CriticalThreshold$" ParameterType="double"/>
+          <OverrideableParameter ID="ConsecutiveSamples" Selector="$Config/ConsecutiveSamples$" ParameterType="int"/>
+        </OverrideableParameters>
+        <MonitorImplementation>
+          <MemberModules>
+            <DataSource ID="DS" TypeID="HyperV.MPE.VMCPU.Aggregation.Scheduling.DataSource">
+              <IntervalSeconds>$Config/IntervalSeconds$</IntervalSeconds>
+              <VMName>$Config/VMName$</VMName>
+              <VMId>$Config/VMId$</VMId>
+              <Mode>$Config/Mode$</Mode>
+            </DataSource>
+            <ConditionDetection ID="CDHealthy" TypeID="System!System.ExpressionFilter">
+              <Expression>
+                <SimpleExpression>
+                  <ValueExpression>
+                    <XPathQuery Type="Double">Property[@Name='AvgWake']</XPathQuery>
+                  </ValueExpression>
+                  <Operator>Less</Operator>
+                  <ValueExpression>
+                    <Value Type="Double">$Config/WarningThreshold$</Value>
+                  </ValueExpression>
+                </SimpleExpression>
+              </Expression>
+            </ConditionDetection>
+            <ConditionDetection ID="CDWarning" TypeID="System!System.ExpressionFilter">
+              <Expression>
+                <And>
+                  <Expression>
+                    <SimpleExpression>
+                      <ValueExpression>
+                        <XPathQuery Type="Double">Property[@Name='AvgWake']</XPathQuery>
+                      </ValueExpression>
+                      <Operator>GreaterEqual</Operator>
+                      <ValueExpression>
+                        <Value Type="Double">$Config/WarningThreshold$</Value>
+                      </ValueExpression>
+                    </SimpleExpression>
+                  </Expression>
+                  <Expression>
+                    <SimpleExpression>
+                      <ValueExpression>
+                        <XPathQuery Type="Double">Property[@Name='AvgWake']</XPathQuery>
+                      </ValueExpression>
+                      <Operator>Less</Operator>
+                      <ValueExpression>
+                        <Value Type="Double">$Config/CriticalThreshold$</Value>
+                      </ValueExpression>
+                    </SimpleExpression>
+                  </Expression>
+                </And>
+              </Expression>
+              <SuppressionSettings>
+                <MatchCount>$Config/ConsecutiveSamples$</MatchCount>
+                <SampleCount>$Config/ConsecutiveSamples$</SampleCount>
+              </SuppressionSettings>
+            </ConditionDetection>
+            <ConditionDetection ID="CDCritical" TypeID="System!System.ExpressionFilter">
+              <Expression>
+                <SimpleExpression>
+                  <ValueExpression>
+                    <XPathQuery Type="Double">Property[@Name='AvgWake']</XPathQuery>
+                  </ValueExpression>
+                  <Operator>GreaterEqual</Operator>
+                  <ValueExpression>
+                    <Value Type="Double">$Config/CriticalThreshold$</Value>
+                  </ValueExpression>
+                </SimpleExpression>
+              </Expression>
+              <SuppressionSettings>
+                <MatchCount>$Config/ConsecutiveSamples$</MatchCount>
+                <SampleCount>$Config/ConsecutiveSamples$</SampleCount>
+              </SuppressionSettings>
+            </ConditionDetection>
+          </MemberModules>
+          <RegularDetections>
+            <RegularDetection MonitorTypeStateID="Healthy">
+              <Node ID="CDHealthy">
+                <Node ID="DS"/>
+              </Node>
+            </RegularDetection>
+            <RegularDetection MonitorTypeStateID="Warning">
+              <Node ID="CDWarning">
+                <Node ID="DS"/>
+              </Node>
+            </RegularDetection>
+            <RegularDetection MonitorTypeStateID="Critical">
+              <Node ID="CDCritical">
+                <Node ID="DS"/>
+              </Node>
+            </RegularDetection>
+          </RegularDetections>
+        </MonitorImplementation>
+      </UnitMonitorType>
+      <UnitMonitorType ID="HyperV.MPE.VMCPU.Aggregation.MonitorType.Host.AverageRunTime" Accessibility="Public">
+        <MonitorTypeStates>
+          <MonitorTypeState ID="Healthy" NoDetection="false"/>
+          <MonitorTypeState ID="Warning" NoDetection="false"/>
+          <MonitorTypeState ID="Critical" NoDetection="false"/>
+        </MonitorTypeStates>
+        <Configuration>
+          <xsd:element name="IntervalSeconds" type="xsd:integer"/>
+          <xsd:element name="Mode" type="xsd:string"/>
+          <xsd:element name="WarningThreshold" type="xsd:double"/>
+          <xsd:element name="CriticalThreshold" type="xsd:double"/>
+          <xsd:element name="ConsecutiveSamples" type="xsd:integer"/>
+        </Configuration>
+        <OverrideableParameters>
+          <OverrideableParameter ID="IntervalSeconds" Selector="$Config/IntervalSeconds$" ParameterType="int"/>
+          <OverrideableParameter ID="WarningThreshold" Selector="$Config/WarningThreshold$" ParameterType="double"/>
+          <OverrideableParameter ID="CriticalThreshold" Selector="$Config/CriticalThreshold$" ParameterType="double"/>
+          <OverrideableParameter ID="ConsecutiveSamples" Selector="$Config/ConsecutiveSamples$" ParameterType="int"/>
+        </OverrideableParameters>
+        <MonitorImplementation>
+          <MemberModules>
+            <DataSource ID="DS" TypeID="HyperV.MPE.VMCPU.Aggregation.Host.DataSource">
+              <IntervalSeconds>$Config/IntervalSeconds$</IntervalSeconds>
+              <Mode>$Config/Mode$</Mode>
+            </DataSource>
+            <ConditionDetection ID="CDHealthy" TypeID="System!System.ExpressionFilter">
+              <Expression>
+                <SimpleExpression>
+                  <ValueExpression>
+                    <XPathQuery Type="Double">Property[@Name='HostValue']</XPathQuery>
+                  </ValueExpression>
+                  <Operator>Less</Operator>
+                  <ValueExpression>
+                    <Value Type="Double">$Config/WarningThreshold$</Value>
+                  </ValueExpression>
+                </SimpleExpression>
+              </Expression>
+            </ConditionDetection>
+            <ConditionDetection ID="CDWarning" TypeID="System!System.ExpressionFilter">
+              <Expression>
+                <And>
+                  <Expression>
+                    <SimpleExpression>
+                      <ValueExpression>
+                        <XPathQuery Type="Double">Property[@Name='HostValue']</XPathQuery>
+                      </ValueExpression>
+                      <Operator>GreaterEqual</Operator>
+                      <ValueExpression>
+                        <Value Type="Double">$Config/WarningThreshold$</Value>
+                      </ValueExpression>
+                    </SimpleExpression>
+                  </Expression>
+                  <Expression>
+                    <SimpleExpression>
+                      <ValueExpression>
+                        <XPathQuery Type="Double">Property[@Name='HostValue']</XPathQuery>
+                      </ValueExpression>
+                      <Operator>Less</Operator>
+                      <ValueExpression>
+                        <Value Type="Double">$Config/CriticalThreshold$</Value>
+                      </ValueExpression>
+                    </SimpleExpression>
+                  </Expression>
+                </And>
+              </Expression>
+              <SuppressionSettings>
+                <MatchCount>$Config/ConsecutiveSamples$</MatchCount>
+                <SampleCount>$Config/ConsecutiveSamples$</SampleCount>
+              </SuppressionSettings>
+            </ConditionDetection>
+            <ConditionDetection ID="CDCritical" TypeID="System!System.ExpressionFilter">
+              <Expression>
+                <SimpleExpression>
+                  <ValueExpression>
+                    <XPathQuery Type="Double">Property[@Name='HostValue']</XPathQuery>
+                  </ValueExpression>
+                  <Operator>GreaterEqual</Operator>
+                  <ValueExpression>
+                    <Value Type="Double">$Config/CriticalThreshold$</Value>
+                  </ValueExpression>
+                </SimpleExpression>
+              </Expression>
+              <SuppressionSettings>
+                <MatchCount>$Config/ConsecutiveSamples$</MatchCount>
+                <SampleCount>$Config/ConsecutiveSamples$</SampleCount>
+              </SuppressionSettings>
+            </ConditionDetection>
+          </MemberModules>
+          <RegularDetections>
+            <RegularDetection MonitorTypeStateID="Healthy">
+              <Node ID="CDHealthy">
+                <Node ID="DS"/>
+              </Node>
+            </RegularDetection>
+            <RegularDetection MonitorTypeStateID="Warning">
+              <Node ID="CDWarning">
+                <Node ID="DS"/>
+              </Node>
+            </RegularDetection>
+            <RegularDetection MonitorTypeStateID="Critical">
+              <Node ID="CDCritical">
+                <Node ID="DS"/>
+              </Node>
+            </RegularDetection>
+          </RegularDetections>
+        </MonitorImplementation>
+      </UnitMonitorType>
+      <UnitMonitorType ID="HyperV.MPE.VMCPU.Aggregation.MonitorType.Host.SchedulerQueue" Accessibility="Public">
+        <MonitorTypeStates>
+          <MonitorTypeState ID="Healthy" NoDetection="false"/>
+          <MonitorTypeState ID="Warning" NoDetection="false"/>
+          <MonitorTypeState ID="Critical" NoDetection="false"/>
+        </MonitorTypeStates>
+        <Configuration>
+          <xsd:element name="IntervalSeconds" type="xsd:integer"/>
+          <xsd:element name="Mode" type="xsd:string"/>
+          <xsd:element name="WarningThreshold" type="xsd:double"/>
+          <xsd:element name="CriticalThreshold" type="xsd:double"/>
+          <xsd:element name="ConsecutiveSamples" type="xsd:integer"/>
+        </Configuration>
+        <OverrideableParameters>
+          <OverrideableParameter ID="IntervalSeconds" Selector="$Config/IntervalSeconds$" ParameterType="int"/>
+          <OverrideableParameter ID="WarningThreshold" Selector="$Config/WarningThreshold$" ParameterType="double"/>
+          <OverrideableParameter ID="CriticalThreshold" Selector="$Config/CriticalThreshold$" ParameterType="double"/>
+          <OverrideableParameter ID="ConsecutiveSamples" Selector="$Config/ConsecutiveSamples$" ParameterType="int"/>
+        </OverrideableParameters>
+        <MonitorImplementation>
+          <MemberModules>
+            <DataSource ID="DS" TypeID="HyperV.MPE.VMCPU.Aggregation.Host.DataSource">
+              <IntervalSeconds>$Config/IntervalSeconds$</IntervalSeconds>
+              <Mode>$Config/Mode$</Mode>
+            </DataSource>
+            <ConditionDetection ID="CDHealthy" TypeID="System!System.ExpressionFilter">
+              <Expression>
+                <SimpleExpression>
+                  <ValueExpression>
+                    <XPathQuery Type="Double">Property[@Name='HostValue']</XPathQuery>
+                  </ValueExpression>
+                  <Operator>Less</Operator>
+                  <ValueExpression>
+                    <Value Type="Double">$Config/WarningThreshold$</Value>
+                  </ValueExpression>
+                </SimpleExpression>
+              </Expression>
+            </ConditionDetection>
+            <ConditionDetection ID="CDWarning" TypeID="System!System.ExpressionFilter">
+              <Expression>
+                <And>
+                  <Expression>
+                    <SimpleExpression>
+                      <ValueExpression>
+                        <XPathQuery Type="Double">Property[@Name='HostValue']</XPathQuery>
+                      </ValueExpression>
+                      <Operator>GreaterEqual</Operator>
+                      <ValueExpression>
+                        <Value Type="Double">$Config/WarningThreshold$</Value>
+                      </ValueExpression>
+                    </SimpleExpression>
+                  </Expression>
+                  <Expression>
+                    <SimpleExpression>
+                      <ValueExpression>
+                        <XPathQuery Type="Double">Property[@Name='HostValue']</XPathQuery>
+                      </ValueExpression>
+                      <Operator>Less</Operator>
+                      <ValueExpression>
+                        <Value Type="Double">$Config/CriticalThreshold$</Value>
+                      </ValueExpression>
+                    </SimpleExpression>
+                  </Expression>
+                </And>
+              </Expression>
+              <SuppressionSettings>
+                <MatchCount>$Config/ConsecutiveSamples$</MatchCount>
+                <SampleCount>$Config/ConsecutiveSamples$</SampleCount>
+              </SuppressionSettings>
+            </ConditionDetection>
+            <ConditionDetection ID="CDCritical" TypeID="System!System.ExpressionFilter">
+              <Expression>
+                <SimpleExpression>
+                  <ValueExpression>
+                    <XPathQuery Type="Double">Property[@Name='HostValue']</XPathQuery>
+                  </ValueExpression>
+                  <Operator>GreaterEqual</Operator>
+                  <ValueExpression>
+                    <Value Type="Double">$Config/CriticalThreshold$</Value>
+                  </ValueExpression>
+                </SimpleExpression>
+              </Expression>
+              <SuppressionSettings>
+                <MatchCount>$Config/ConsecutiveSamples$</MatchCount>
+                <SampleCount>$Config/ConsecutiveSamples$</SampleCount>
+              </SuppressionSettings>
+            </ConditionDetection>
+          </MemberModules>
+          <RegularDetections>
+            <RegularDetection MonitorTypeStateID="Healthy">
+              <Node ID="CDHealthy">
+                <Node ID="DS"/>
+              </Node>
+            </RegularDetection>
+            <RegularDetection MonitorTypeStateID="Warning">
+              <Node ID="CDWarning">
+                <Node ID="DS"/>
+              </Node>
+            </RegularDetection>
+            <RegularDetection MonitorTypeStateID="Critical">
+              <Node ID="CDCritical">
+                <Node ID="DS"/>
+              </Node>
+            </RegularDetection>
+          </RegularDetections>
+        </MonitorImplementation>
+      </UnitMonitorType>
+      <UnitMonitorType ID="HyperV.MPE.VMCPU.Aggregation.MonitorType.Host.vCPURatio" Accessibility="Public">
+        <MonitorTypeStates>
+          <MonitorTypeState ID="Healthy" NoDetection="false"/>
+          <MonitorTypeState ID="Warning" NoDetection="false"/>
+          <MonitorTypeState ID="Critical" NoDetection="false"/>
+        </MonitorTypeStates>
+        <Configuration>
+          <xsd:element name="IntervalSeconds" type="xsd:integer"/>
+          <xsd:element name="Mode" type="xsd:string"/>
+          <xsd:element name="WarningThreshold" type="xsd:double"/>
+          <xsd:element name="CriticalThreshold" type="xsd:double"/>
+          <xsd:element name="ConsecutiveSamples" type="xsd:integer"/>
+        </Configuration>
+        <OverrideableParameters>
+          <OverrideableParameter ID="IntervalSeconds" Selector="$Config/IntervalSeconds$" ParameterType="int"/>
+          <OverrideableParameter ID="WarningThreshold" Selector="$Config/WarningThreshold$" ParameterType="double"/>
+          <OverrideableParameter ID="CriticalThreshold" Selector="$Config/CriticalThreshold$" ParameterType="double"/>
+          <OverrideableParameter ID="ConsecutiveSamples" Selector="$Config/ConsecutiveSamples$" ParameterType="int"/>
+        </OverrideableParameters>
+        <MonitorImplementation>
+          <MemberModules>
+            <DataSource ID="DS" TypeID="HyperV.MPE.VMCPU.Aggregation.Host.DataSource">
+              <IntervalSeconds>$Config/IntervalSeconds$</IntervalSeconds>
+              <Mode>$Config/Mode$</Mode>
+            </DataSource>
+            <ConditionDetection ID="CDHealthy" TypeID="System!System.ExpressionFilter">
+              <Expression>
+                <SimpleExpression>
+                  <ValueExpression>
+                    <XPathQuery Type="Double">Property[@Name='HostValue']</XPathQuery>
+                  </ValueExpression>
+                  <Operator>Less</Operator>
+                  <ValueExpression>
+                    <Value Type="Double">$Config/WarningThreshold$</Value>
+                  </ValueExpression>
+                </SimpleExpression>
+              </Expression>
+            </ConditionDetection>
+            <ConditionDetection ID="CDWarning" TypeID="System!System.ExpressionFilter">
+              <Expression>
+                <And>
+                  <Expression>
+                    <SimpleExpression>
+                      <ValueExpression>
+                        <XPathQuery Type="Double">Property[@Name='HostValue']</XPathQuery>
+                      </ValueExpression>
+                      <Operator>GreaterEqual</Operator>
+                      <ValueExpression>
+                        <Value Type="Double">$Config/WarningThreshold$</Value>
+                      </ValueExpression>
+                    </SimpleExpression>
+                  </Expression>
+                  <Expression>
+                    <SimpleExpression>
+                      <ValueExpression>
+                        <XPathQuery Type="Double">Property[@Name='HostValue']</XPathQuery>
+                      </ValueExpression>
+                      <Operator>Less</Operator>
+                      <ValueExpression>
+                        <Value Type="Double">$Config/CriticalThreshold$</Value>
+                      </ValueExpression>
+                    </SimpleExpression>
+                  </Expression>
+                </And>
+              </Expression>
+              <SuppressionSettings>
+                <MatchCount>$Config/ConsecutiveSamples$</MatchCount>
+                <SampleCount>$Config/ConsecutiveSamples$</SampleCount>
+              </SuppressionSettings>
+            </ConditionDetection>
+            <ConditionDetection ID="CDCritical" TypeID="System!System.ExpressionFilter">
+              <Expression>
+                <SimpleExpression>
+                  <ValueExpression>
+                    <XPathQuery Type="Double">Property[@Name='HostValue']</XPathQuery>
+                  </ValueExpression>
+                  <Operator>GreaterEqual</Operator>
+                  <ValueExpression>
+                    <Value Type="Double">$Config/CriticalThreshold$</Value>
+                  </ValueExpression>
+                </SimpleExpression>
+              </Expression>
+              <SuppressionSettings>
+                <MatchCount>$Config/ConsecutiveSamples$</MatchCount>
+                <SampleCount>$Config/ConsecutiveSamples$</SampleCount>
+              </SuppressionSettings>
+            </ConditionDetection>
+          </MemberModules>
+          <RegularDetections>
+            <RegularDetection MonitorTypeStateID="Healthy">
+              <Node ID="CDHealthy">
+                <Node ID="DS"/>
+              </Node>
+            </RegularDetection>
+            <RegularDetection MonitorTypeStateID="Warning">
+              <Node ID="CDWarning">
+                <Node ID="DS"/>
+              </Node>
+            </RegularDetection>
+            <RegularDetection MonitorTypeStateID="Critical">
+              <Node ID="CDCritical">
+                <Node ID="DS"/>
+              </Node>
+            </RegularDetection>
+          </RegularDetections>
+        </MonitorImplementation>
+      </UnitMonitorType>
+    </MonitorTypes>
+  </TypeDefinitions>
+  <Monitoring>
+    <Discoveries>
+      <Discovery ID="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine.Discovery" Enabled="true" Target="HVDiscovery!Microsoft.Windows.HyperV.Discovery.ServerRole" ConfirmDelivery="false" Remotable="true" Priority="Normal">
+        <Category>Discovery</Category>
+        <DiscoveryTypes>
+          <DiscoveryClass TypeID="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine">
+            <Property TypeID="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine" PropertyID="VMId"/>
+            <Property TypeID="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine" PropertyID="VMName"/>
+            <Property TypeID="System!System.Entity" PropertyID="DisplayName"/>
+          </DiscoveryClass>
+          <DiscoveryRelationship TypeID="SC!Microsoft.SystemCenter.HealthServiceShouldManageEntity"/>
+        </DiscoveryTypes>
+        <DataSource ID="DS" TypeID="Windows!Microsoft.Windows.TimedPowerShell.DiscoveryProvider">
+          <IntervalSeconds>300</IntervalSeconds>
+          <SyncTime/>
+          <ScriptName>HyperV_VMCPU_PersistentDiscovery_v2.1.0.2.ps1</ScriptName>
+          <ScriptBody>param(
+    [Parameter(Mandatory=$true)][string]$SourceId,
+    [Parameter(Mandatory=$true)][string]$ManagedEntityId,
+    [Parameter(Mandatory=$true)][string]$ComputerName
+)
+# Hyper-V VM CPU Aggregation v2.1.0.2
+# GUID-keyed unhosted VM discovery, with per-VM fallback for damaged registrations.
+# Healthy VMs must be discovered even when one unrelated Get-VM query fails.
+# Cluster inventory is read on each node to preserve GUIDs across migration.
+# A clustered VM is managed only by the agent on its cluster OwnerNode.
+$API = New-Object -ComObject 'MOM.ScriptAPI'
+try {
+    $Known = @{}
+    $LocalIds = @{}
+    $ClusteredIds = @{}
+    $Skipped = New-Object 'System.Collections.Generic.List[string]'
+    $FallbackUsed = $false
+
+    try {
+        # Fast path: unchanged for healthy Windows Server 2022/2025 hosts.
+        $LocalVMs = @(Get-VM -ErrorAction Stop)
+        foreach ($VM in $LocalVMs) {
+            try {
+                $Id = ([guid]$VM.VMId).ToString('D').ToLowerInvariant()
+                $Known[$Id] = [string]$VM.Name
+                $LocalIds[$Id] = $true
+                if ($VM.IsClustered) { $ClusteredIds[$Id] = $true }
+            }
+            catch {
+                $Skipped.Add('Invalid VM ID in Get-VM inventory')
+            }
+        }
+    }
+    catch {
+        # A single bad registered VM can make the *entire* Get-VM call fail.
+        # Re-enumerate GUIDs via the Hyper-V WMI provider and isolate failures.
+        $FallbackUsed = $true
+        $BulkFailure = $_.Exception.Message
+        $WmiVMs = @(Get-CimInstance -Namespace 'root/virtualization/v2' `
+            -ClassName Msvm_ComputerSystem -Filter "Caption='Virtual Machine'" `
+            -ErrorAction Stop)
+
+        if ($WmiVMs.Count -eq 0) {
+            # Bulk Get-VM failed, so an empty WMI inventory cannot be trusted.
+            # Do not publish a snapshot that could erase previous discoveries.
+            throw 'Bulk Get-VM failed and WMI returned no VM records; discovery snapshot suppressed.'
+        }
+
+        foreach ($Row in $WmiVMs) {
+            $ParsedGuid = [guid]::Empty
+            if (-not [guid]::TryParse([string]$Row.Name, [ref]$ParsedGuid)) {
+                $Skipped.Add('WMI entry with invalid VM GUID')
+                continue
+            }
+            $Id = $ParsedGuid.ToString('D').ToLowerInvariant()
+            # Preserve this known identity even if its local PowerShell object
+            # is unavailable, avoiding an unnecessary disappearance of the VM.
+            # ElementName is the actual Hyper-V VM name, NOT the cluster role.
+            $Known[$Id] = [string]$Row.ElementName
+
+            try {
+                $ResolvedVM = Get-VM -Id $ParsedGuid -ErrorAction Stop
+                if ($null -eq $ResolvedVM) { throw 'Get-VM returned no object' }
+                $Known[$Id] = [string]$ResolvedVM.Name
+                $LocalIds[$Id] = $true
+                if ($ResolvedVM.IsClustered) { $ClusteredIds[$Id] = $true }
+            }
+            catch {
+                # Never assign HealthService ownership to an inaccessible VM.
+                # Continue processing other GUIDs, including healthy VMs.
+                $Skipped.Add(('{0} ({1})' -f [string]$Row.ElementName, $Id))
+            }
+        }
+
+        # One warning per discovery cycle, not one for each corrupt VM.
+        $Summary = 'Bulk Get-VM failed on ' + $ComputerName +
+            '; fallback resolved ' + $LocalIds.Count + ' accessible VMs. ' +
+            'Skipped VM(s): ' + ($Skipped.ToArray() -join ', ')
+        if ($Summary.Length -gt 3500) { $Summary = $Summary.Substring(0,3500) }
+        $API.LogScriptEvent('HyperV.VMCPU.PersistentDiscovery', 2092, 2, $Summary)
+    }
+
+    # Every cluster node discovers VM GUIDs to preserve GUID-keyed identity.
+    # Ownership is a separate decision and MUST use the cluster OwnerNode,
+    # not merely whether Get-VM happens to return a registered VM.
+    $OwnerByGuid = @{}
+    if (Get-Command Get-ClusterResource -ErrorAction SilentlyContinue) {
+        try {
+            $VMResources = @(Get-ClusterResource -ErrorAction Stop | Where-Object {
+                [string]$_.ResourceType -eq 'Virtual Machine'
+            })
+            foreach ($Resource in $VMResources) {
+                try {
+                    $Parameter = Get-ClusterParameter -InputObject $Resource `
+                        -Name VmId -ErrorAction Stop
+                    $Id = ([guid]$Parameter.Value).ToString('D').ToLowerInvariant()
+                    if (-not $Known.ContainsKey($Id)) {
+                        # Cluster role display names are not VM names.
+                        $Known[$Id] = $null
+                    }
+                    $ClusteredIds[$Id] = $true
+
+                    $OwnerText = [string]$Resource.OwnerNode.Name
+                    if ([string]::IsNullOrWhiteSpace($OwnerText)) {
+                        $OwnerText = [string]$Resource.OwnerNode
+                    }
+                    if (-not [string]::IsNullOrWhiteSpace($OwnerText)) {
+                        $OwnerByGuid[$Id] = $OwnerText.Split('.')[0]
+                    }
+                }
+                catch {
+                    # A bad cluster resource must not block other VMs.
+                    continue
+                }
+            }
+        }
+        catch {
+            # Fail closed for known clustered VMs if ownership is unknown.
+            # Standalone VMs remain eligible for local management.
+        }
+    }
+
+    $ThisNode = ([string]$ComputerName).Split('.')[0]
+    $SuppressedOwnership = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($Id in @($LocalIds.Keys)) {
+        if ($OwnerByGuid.ContainsKey($Id)) {
+            if (-not ([string]$OwnerByGuid[$Id]).Equals(
+                $ThisNode, [System.StringComparison]::OrdinalIgnoreCase)) {
+                [void]$LocalIds.Remove($Id)
+            }
+        }
+        elseif ($ClusteredIds.ContainsKey($Id)) {
+            # Never claim a clustered VM merely because it is registered here.
+            # The owner must be positively identified via the cluster resource.
+            [void]$LocalIds.Remove($Id)
+            $SuppressedOwnership.Add($Id)
+        }
+    }
+
+    if ($SuppressedOwnership.Count -gt 0) {
+        $OwnerWarning = ('Ownership withheld on {0} for {1} clustered VM(s) because the ' +
+            'cluster OwnerNode could not be verified: {2}') -f $ComputerName,
+            $SuppressedOwnership.Count, ($SuppressedOwnership.ToArray() -join ', ')
+        $API.LogScriptEvent('HyperV.VMCPU.PersistentDiscovery', 2094, 2, $OwnerWarning)
+    }
+
+    if ($Known.Count -eq 0 -and $FallbackUsed) {
+        # A failed full inventory is not an authoritative empty snapshot.
+        $API.LogScriptEvent('HyperV.VMCPU.PersistentDiscovery', 2093, 2,
+            'Fallback produced no VM identities; discovery snapshot withheld on ' + $ComputerName)
+        return
+    }
+
+    $DiscoveryPayload = $API.CreateDiscoveryData(0, $SourceId, $ManagedEntityId)
+    $Service = $null
+    foreach ($Id in @($Known.Keys | Sort-Object)) {
+        $Instance = $DiscoveryPayload.CreateClassInstance("$MPElement[Name='HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine']$")
+        $Instance.AddProperty("$MPElement[Name='HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine']/VMId$", $Id)
+        if (-not [string]::IsNullOrWhiteSpace([string]$Known[$Id])) {
+            $Instance.AddProperty("$MPElement[Name='HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine']/VMName$", $Known[$Id])
+            $Instance.AddProperty("$MPElement[Name='System!System.Entity']/DisplayName$", $Known[$Id])
+        }
+        $DiscoveryPayload.AddInstance($Instance)
+
+        if ($LocalIds.ContainsKey($Id)) {
+            if ($null -eq $Service) {
+                $Service = $DiscoveryPayload.CreateClassInstance("$MPElement[Name='SC!Microsoft.SystemCenter.HealthService']$")
+                $Service.AddProperty("$MPElement[Name='Windows!Microsoft.Windows.Computer']/PrincipalName$", $ComputerName)
+                $DiscoveryPayload.AddInstance($Service)
+            }
+            $Manage = $DiscoveryPayload.CreateRelationshipInstance("$MPElement[Name='SC!Microsoft.SystemCenter.HealthServiceShouldManageEntity']$")
+            $Manage.Source = $Service
+            $Manage.Target = $Instance
+            $DiscoveryPayload.AddInstance($Manage)
+        }
+    }
+    $DiscoveryPayload
+}
+catch {
+    # A completely failed discovery must never emit an empty snapshot.
+    $API.LogScriptEvent('HyperV.VMCPU.PersistentDiscovery', 2091, 2, $_.Exception.Message)
+    throw
+}
+</ScriptBody>
+          <Parameters>
+            <Parameter>
+              <Name>SourceId</Name>
+              <Value>$MPElement$</Value>
+            </Parameter>
+            <Parameter>
+              <Name>ManagedEntityId</Name>
+              <Value>$Target/Id$</Value>
+            </Parameter>
+            <Parameter>
+              <Name>ComputerName</Name>
+              <Value>$Target/Host/Property[Type="Windows!Microsoft.Windows.Computer"]/PrincipalName$</Value>
+            </Parameter>
+          </Parameters>
+          <TimeoutSeconds>120</TimeoutSeconds>
+        </DataSource>
+      </Discovery>
+    </Discoveries>
+    <Rules>
+      <Rule ID="HyperV.MPE.VMCPU.Aggregation.AverageGuest.Rule" Enabled="true" Target="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine" ConfirmDelivery="false" Remotable="true" Priority="Normal" DiscardLevel="100">
+        <Category>PerformanceCollection</Category>
+        <DataSources>
+          <DataSource ID="DS" TypeID="HyperV.MPE.VMCPU.Aggregation.DataSource">
+            <IntervalSeconds>300</IntervalSeconds>
+            <VMName>$Target/Property[Type="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine"]/VMName$</VMName>
+            <VMId>$Target/Property[Type="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine"]/VMId$</VMId>
+          </DataSource>
+        </DataSources>
+        <ConditionDetection ID="Mapper" TypeID="Perf!System.Performance.DataGenericMapper">
+          <ObjectName>Hyper-V VM CPU (Aggregated)</ObjectName>
+          <CounterName>Average % Guest Run Time</CounterName>
+          <InstanceName>$Data/Property[@Name='ActualVMName']$</InstanceName>
+          <Value>$Data/Property[@Name='AvgGuest']$</Value>
+        </ConditionDetection>
+        <WriteActions>
+          <WriteAction ID="WriteToDB" TypeID="SC!Microsoft.SystemCenter.CollectPerformanceData"/>
+          <WriteAction ID="WriteToDW" TypeID="DW!Microsoft.SystemCenter.DataWarehouse.PublishPerformanceData"/>
+        </WriteActions>
+      </Rule>
+      <Rule ID="HyperV.MPE.VMCPU.Aggregation.AverageHypervisor.Rule" Enabled="true" Target="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine" ConfirmDelivery="false" Remotable="true" Priority="Normal" DiscardLevel="100">
+        <Category>PerformanceCollection</Category>
+        <DataSources>
+          <DataSource ID="DS" TypeID="HyperV.MPE.VMCPU.Aggregation.DataSource">
+            <IntervalSeconds>300</IntervalSeconds>
+            <VMName>$Target/Property[Type="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine"]/VMName$</VMName>
+            <VMId>$Target/Property[Type="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine"]/VMId$</VMId>
+          </DataSource>
+        </DataSources>
+        <ConditionDetection ID="Mapper" TypeID="Perf!System.Performance.DataGenericMapper">
+          <ObjectName>Hyper-V VM CPU (Aggregated)</ObjectName>
+          <CounterName>Average % Hypervisor Run Time</CounterName>
+          <InstanceName>$Data/Property[@Name='ActualVMName']$</InstanceName>
+          <Value>$Data/Property[@Name='AvgHypervisor']$</Value>
+        </ConditionDetection>
+        <WriteActions>
+          <WriteAction ID="WriteToDB" TypeID="SC!Microsoft.SystemCenter.CollectPerformanceData"/>
+          <WriteAction ID="WriteToDW" TypeID="DW!Microsoft.SystemCenter.DataWarehouse.PublishPerformanceData"/>
+        </WriteActions>
+      </Rule>
+      <Rule ID="HyperV.MPE.VMCPU.Aggregation.AverageTotal.Rule" Enabled="true" Target="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine" ConfirmDelivery="false" Remotable="true" Priority="Normal" DiscardLevel="100">
+        <Category>PerformanceCollection</Category>
+        <DataSources>
+          <DataSource ID="DS" TypeID="HyperV.MPE.VMCPU.Aggregation.DataSource">
+            <IntervalSeconds>300</IntervalSeconds>
+            <VMName>$Target/Property[Type="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine"]/VMName$</VMName>
+            <VMId>$Target/Property[Type="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine"]/VMId$</VMId>
+          </DataSource>
+        </DataSources>
+        <ConditionDetection ID="Mapper" TypeID="Perf!System.Performance.DataGenericMapper">
+          <ObjectName>Hyper-V VM CPU (Aggregated)</ObjectName>
+          <CounterName>Average % Total Run Time</CounterName>
+          <InstanceName>$Data/Property[@Name='ActualVMName']$</InstanceName>
+          <Value>$Data/Property[@Name='AvgTotal']$</Value>
+        </ConditionDetection>
+        <WriteActions>
+          <WriteAction ID="WriteToDB" TypeID="SC!Microsoft.SystemCenter.CollectPerformanceData"/>
+          <WriteAction ID="WriteToDW" TypeID="DW!Microsoft.SystemCenter.DataWarehouse.PublishPerformanceData"/>
+        </WriteActions>
+      </Rule>
+      <Rule ID="HyperV.MPE.VMCPU.Aggregation.MaximumTotal.Rule" Enabled="true" Target="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine" ConfirmDelivery="false" Remotable="true" Priority="Normal" DiscardLevel="100">
+        <Category>PerformanceCollection</Category>
+        <DataSources>
+          <DataSource ID="DS" TypeID="HyperV.MPE.VMCPU.Aggregation.DataSource">
+            <IntervalSeconds>300</IntervalSeconds>
+            <VMName>$Target/Property[Type="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine"]/VMName$</VMName>
+            <VMId>$Target/Property[Type="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine"]/VMId$</VMId>
+          </DataSource>
+        </DataSources>
+        <ConditionDetection ID="Mapper" TypeID="Perf!System.Performance.DataGenericMapper">
+          <ObjectName>Hyper-V VM CPU (Aggregated)</ObjectName>
+          <CounterName>Maximum vCPU % Total Run Time</CounterName>
+          <InstanceName>$Data/Property[@Name='ActualVMName']$</InstanceName>
+          <Value>$Data/Property[@Name='MaxTotal']$</Value>
+        </ConditionDetection>
+        <WriteActions>
+          <WriteAction ID="WriteToDB" TypeID="SC!Microsoft.SystemCenter.CollectPerformanceData"/>
+          <WriteAction ID="WriteToDW" TypeID="DW!Microsoft.SystemCenter.DataWarehouse.PublishPerformanceData"/>
+        </WriteActions>
+      </Rule>
+      <Rule ID="HyperV.MPE.VMCPU.Aggregation.SummedTotal.Rule" Enabled="true" Target="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine" ConfirmDelivery="false" Remotable="true" Priority="Normal" DiscardLevel="100">
+        <Category>PerformanceCollection</Category>
+        <DataSources>
+          <DataSource ID="DS" TypeID="HyperV.MPE.VMCPU.Aggregation.DataSource">
+            <IntervalSeconds>300</IntervalSeconds>
+            <VMName>$Target/Property[Type="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine"]/VMName$</VMName>
+            <VMId>$Target/Property[Type="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine"]/VMId$</VMId>
+          </DataSource>
+        </DataSources>
+        <ConditionDetection ID="Mapper" TypeID="Perf!System.Performance.DataGenericMapper">
+          <ObjectName>Hyper-V VM CPU (Aggregated)</ObjectName>
+          <CounterName>Summed % Total Run Time</CounterName>
+          <InstanceName>$Data/Property[@Name='ActualVMName']$</InstanceName>
+          <Value>$Data/Property[@Name='SumTotal']$</Value>
+        </ConditionDetection>
+        <WriteActions>
+          <WriteAction ID="WriteToDB" TypeID="SC!Microsoft.SystemCenter.CollectPerformanceData"/>
+          <WriteAction ID="WriteToDW" TypeID="DW!Microsoft.SystemCenter.DataWarehouse.PublishPerformanceData"/>
+        </WriteActions>
+      </Rule>
+      <Rule ID="HyperV.MPE.VMCPU.Aggregation.VM.AverageWait.Rule" Enabled="true" Target="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine" ConfirmDelivery="false" Remotable="true" Priority="Normal" DiscardLevel="100">
+        <Category>PerformanceCollection</Category>
+        <DataSources>
+          <DataSource ID="DS" TypeID="HyperV.MPE.VMCPU.Aggregation.Scheduling.DataSource">
+            <IntervalSeconds>300</IntervalSeconds>
+            <VMName>$Target/Property[Type="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine"]/VMName$</VMName>
+            <VMId>$Target/Property[Type="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine"]/VMId$</VMId>
+            <Mode>WaitDispatch</Mode>
+          </DataSource>
+        </DataSources>
+        <ConditionDetection ID="Mapper" TypeID="Perf!System.Performance.DataGenericMapper">
+          <ObjectName>Hyper-V VM CPU (Aggregated)</ObjectName>
+          <CounterName>Average CPU Wait Time Per Dispatch</CounterName>
+          <InstanceName>$Data/Property[@Name='ActualVMName']$</InstanceName>
+          <Value>$Data/Property[@Name='AvgWait']$</Value>
+        </ConditionDetection>
+        <WriteActions>
+          <WriteAction ID="WriteToDB" TypeID="SC!Microsoft.SystemCenter.CollectPerformanceData"/>
+          <WriteAction ID="WriteToDW" TypeID="DW!Microsoft.SystemCenter.DataWarehouse.PublishPerformanceData"/>
+        </WriteActions>
+      </Rule>
+      <Rule ID="HyperV.MPE.VMCPU.Aggregation.VM.MaximumWait.Rule" Enabled="true" Target="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine" ConfirmDelivery="false" Remotable="true" Priority="Normal" DiscardLevel="100">
+        <Category>PerformanceCollection</Category>
+        <DataSources>
+          <DataSource ID="DS" TypeID="HyperV.MPE.VMCPU.Aggregation.Scheduling.DataSource">
+            <IntervalSeconds>300</IntervalSeconds>
+            <VMName>$Target/Property[Type="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine"]/VMName$</VMName>
+            <VMId>$Target/Property[Type="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine"]/VMId$</VMId>
+            <Mode>WaitDispatch</Mode>
+          </DataSource>
+        </DataSources>
+        <ConditionDetection ID="Mapper" TypeID="Perf!System.Performance.DataGenericMapper">
+          <ObjectName>Hyper-V VM CPU (Aggregated)</ObjectName>
+          <CounterName>Maximum vCPU Wait Time Per Dispatch</CounterName>
+          <InstanceName>$Data/Property[@Name='ActualVMName']$</InstanceName>
+          <Value>$Data/Property[@Name='MaxWait']$</Value>
+        </ConditionDetection>
+        <WriteActions>
+          <WriteAction ID="WriteToDB" TypeID="SC!Microsoft.SystemCenter.CollectPerformanceData"/>
+          <WriteAction ID="WriteToDW" TypeID="DW!Microsoft.SystemCenter.DataWarehouse.PublishPerformanceData"/>
+        </WriteActions>
+      </Rule>
+      <Rule ID="HyperV.MPE.VMCPU.Aggregation.VM.DispatchRate.Rule" Enabled="true" Target="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine" ConfirmDelivery="false" Remotable="true" Priority="Normal" DiscardLevel="100">
+        <Category>PerformanceCollection</Category>
+        <DataSources>
+          <DataSource ID="DS" TypeID="HyperV.MPE.VMCPU.Aggregation.Scheduling.DataSource">
+            <IntervalSeconds>300</IntervalSeconds>
+            <VMName>$Target/Property[Type="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine"]/VMName$</VMName>
+            <VMId>$Target/Property[Type="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine"]/VMId$</VMId>
+            <Mode>WaitDispatch</Mode>
+          </DataSource>
+        </DataSources>
+        <ConditionDetection ID="Mapper" TypeID="Perf!System.Performance.DataGenericMapper">
+          <ObjectName>Hyper-V VM CPU (Aggregated)</ObjectName>
+          <CounterName>Logical Processor Dispatches/sec (VM Total)</CounterName>
+          <InstanceName>$Data/Property[@Name='ActualVMName']$</InstanceName>
+          <Value>$Data/Property[@Name='SumDispatch']$</Value>
+        </ConditionDetection>
+        <WriteActions>
+          <WriteAction ID="WriteToDB" TypeID="SC!Microsoft.SystemCenter.CollectPerformanceData"/>
+          <WriteAction ID="WriteToDW" TypeID="DW!Microsoft.SystemCenter.DataWarehouse.PublishPerformanceData"/>
+        </WriteActions>
+      </Rule>
+      <Rule ID="HyperV.MPE.VMCPU.Aggregation.VM.Contention.Rule" Enabled="true" Target="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine" ConfirmDelivery="false" Remotable="true" Priority="Normal" DiscardLevel="100">
+        <Category>PerformanceCollection</Category>
+        <DataSources>
+          <DataSource ID="DS" TypeID="HyperV.MPE.VMCPU.Aggregation.Scheduling.DataSource">
+            <IntervalSeconds>300</IntervalSeconds>
+            <VMName>$Target/Property[Type="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine"]/VMName$</VMName>
+            <VMId>$Target/Property[Type="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine"]/VMId$</VMId>
+            <Mode>Contention</Mode>
+          </DataSource>
+        </DataSources>
+        <ConditionDetection ID="Mapper" TypeID="Perf!System.Performance.DataGenericMapper">
+          <ObjectName>Hyper-V VM CPU (Aggregated)</ObjectName>
+          <CounterName>Average CPU Contention Time Per Dispatch</CounterName>
+          <InstanceName>$Data/Property[@Name='ActualVMName']$</InstanceName>
+          <Value>$Data/Property[@Name='AvgContention']$</Value>
+        </ConditionDetection>
+        <WriteActions>
+          <WriteAction ID="WriteToDB" TypeID="SC!Microsoft.SystemCenter.CollectPerformanceData"/>
+          <WriteAction ID="WriteToDW" TypeID="DW!Microsoft.SystemCenter.DataWarehouse.PublishPerformanceData"/>
+        </WriteActions>
+      </Rule>
+      <Rule ID="HyperV.MPE.VMCPU.Aggregation.VM.Wake.Rule" Enabled="false" Target="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine" ConfirmDelivery="false" Remotable="true" Priority="Normal" DiscardLevel="100">
+        <Category>PerformanceCollection</Category>
+        <DataSources>
+          <DataSource ID="DS" TypeID="HyperV.MPE.VMCPU.Aggregation.Scheduling.DataSource">
+            <IntervalSeconds>300</IntervalSeconds>
+            <VMName>$Target/Property[Type="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine"]/VMName$</VMName>
+            <VMId>$Target/Property[Type="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine"]/VMId$</VMId>
+            <Mode>Wake</Mode>
+          </DataSource>
+        </DataSources>
+        <ConditionDetection ID="Mapper" TypeID="Perf!System.Performance.DataGenericMapper">
+          <ObjectName>Hyper-V VM CPU (Aggregated)</ObjectName>
+          <CounterName>Average CPU Wake Up Time Per Dispatch</CounterName>
+          <InstanceName>$Data/Property[@Name='ActualVMName']$</InstanceName>
+          <Value>$Data/Property[@Name='AvgWake']$</Value>
+        </ConditionDetection>
+        <WriteActions>
+          <WriteAction ID="WriteToDB" TypeID="SC!Microsoft.SystemCenter.CollectPerformanceData"/>
+          <WriteAction ID="WriteToDW" TypeID="DW!Microsoft.SystemCenter.DataWarehouse.PublishPerformanceData"/>
+        </WriteActions>
+      </Rule>
+      <Rule ID="HyperV.MPE.VMCPU.Aggregation.Host.AverageRunTime.Rule" Enabled="true" Target="HVDiscovery!Microsoft.Windows.HyperV.Discovery.ServerRole" ConfirmDelivery="false" Remotable="true" Priority="Normal" DiscardLevel="100">
+        <Category>PerformanceCollection</Category>
+        <DataSources>
+          <DataSource ID="DS" TypeID="HyperV.MPE.VMCPU.Aggregation.Host.DataSource">
+            <IntervalSeconds>300</IntervalSeconds>
+            <Mode>HostTotal</Mode>
+          </DataSource>
+        </DataSources>
+        <ConditionDetection ID="Mapper" TypeID="Perf!System.Performance.DataGenericMapper">
+          <ObjectName>Hyper-V Host CPU</ObjectName>
+          <CounterName>Host Logical Processor % Total Run Time (Average)</CounterName>
+          <InstanceName>$Target/Host/Property[Type="Windows!Microsoft.Windows.Computer"]/NetworkName$</InstanceName>
+          <Value>$Data/Property[@Name='HostValue']$</Value>
+        </ConditionDetection>
+        <WriteActions>
+          <WriteAction ID="WriteToDB" TypeID="SC!Microsoft.SystemCenter.CollectPerformanceData"/>
+          <WriteAction ID="WriteToDW" TypeID="DW!Microsoft.SystemCenter.DataWarehouse.PublishPerformanceData"/>
+        </WriteActions>
+      </Rule>
+      <Rule ID="HyperV.MPE.VMCPU.Aggregation.Host.SchedulerQueue.Rule" Enabled="false" Target="HVDiscovery!Microsoft.Windows.HyperV.Discovery.ServerRole" ConfirmDelivery="false" Remotable="true" Priority="Normal" DiscardLevel="100">
+        <Category>PerformanceCollection</Category>
+        <DataSources>
+          <DataSource ID="DS" TypeID="HyperV.MPE.VMCPU.Aggregation.Host.DataSource">
+            <IntervalSeconds>300</IntervalSeconds>
+            <Mode>Scheduler</Mode>
+          </DataSource>
+        </DataSources>
+        <ConditionDetection ID="Mapper" TypeID="Perf!System.Performance.DataGenericMapper">
+          <ObjectName>Hyper-V Host CPU</ObjectName>
+          <CounterName>Scheduler Local Run List Size (Max LP)</CounterName>
+          <InstanceName>$Target/Host/Property[Type="Windows!Microsoft.Windows.Computer"]/NetworkName$</InstanceName>
+          <Value>$Data/Property[@Name='HostValue']$</Value>
+        </ConditionDetection>
+        <WriteActions>
+          <WriteAction ID="WriteToDB" TypeID="SC!Microsoft.SystemCenter.CollectPerformanceData"/>
+          <WriteAction ID="WriteToDW" TypeID="DW!Microsoft.SystemCenter.DataWarehouse.PublishPerformanceData"/>
+        </WriteActions>
+      </Rule>
+      <Rule ID="HyperV.MPE.VMCPU.Aggregation.Host.vCPURatio.Rule" Enabled="false" Target="HVDiscovery!Microsoft.Windows.HyperV.Discovery.ServerRole" ConfirmDelivery="false" Remotable="true" Priority="Normal" DiscardLevel="100">
+        <Category>PerformanceCollection</Category>
+        <DataSources>
+          <DataSource ID="DS" TypeID="HyperV.MPE.VMCPU.Aggregation.Host.DataSource">
+            <IntervalSeconds>300</IntervalSeconds>
+            <Mode>Ratio</Mode>
+          </DataSource>
+        </DataSources>
+        <ConditionDetection ID="Mapper" TypeID="Perf!System.Performance.DataGenericMapper">
+          <ObjectName>Hyper-V Host CPU</ObjectName>
+          <CounterName>Running vCPU-to-Logical-Processor Ratio</CounterName>
+          <InstanceName>$Target/Host/Property[Type="Windows!Microsoft.Windows.Computer"]/NetworkName$</InstanceName>
+          <Value>$Data/Property[@Name='HostValue']$</Value>
+        </ConditionDetection>
+        <WriteActions>
+          <WriteAction ID="WriteToDB" TypeID="SC!Microsoft.SystemCenter.CollectPerformanceData"/>
+          <WriteAction ID="WriteToDW" TypeID="DW!Microsoft.SystemCenter.DataWarehouse.PublishPerformanceData"/>
+        </WriteActions>
+      </Rule>
+    </Rules>
+    <Monitors>
+      <UnitMonitor ID="HyperV.MPE.VMCPU.Aggregation.Monitor.AverageGuest" Accessibility="Public" Enabled="false" Target="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine" ParentMonitorID="Health!System.Health.PerformanceState" Remotable="true" Priority="Normal" TypeID="HyperV.MPE.VMCPU.Aggregation.MonitorType.AverageGuest" ConfirmDelivery="false">
+        <Category>PerformanceHealth</Category>
+        <AlertSettings AlertMessage="HyperV.MPE.VMCPU.Aggregation.Monitor.AverageGuest.AlertMessage">
+          <AlertOnState>Warning</AlertOnState>
+          <AutoResolve>true</AutoResolve>
+          <AlertPriority>Normal</AlertPriority>
+          <AlertSeverity>MatchMonitorHealth</AlertSeverity>
+          <AlertParameters>
+            <AlertParameter1>$Data/Context/Property[@Name='AvgGuest']$</AlertParameter1>
+            <AlertParameter2>$Data/Context/Property[@Name='ActualVMName']$</AlertParameter2>
+          </AlertParameters>
+        </AlertSettings>
+        <OperationalStates>
+          <OperationalState ID="Healthy" MonitorTypeStateID="Healthy" HealthState="Success"/>
+          <OperationalState ID="Warning" MonitorTypeStateID="Warning" HealthState="Warning"/>
+          <OperationalState ID="Critical" MonitorTypeStateID="Critical" HealthState="Error"/>
+        </OperationalStates>
+        <Configuration>
+          <IntervalSeconds>300</IntervalSeconds>
+          <VMName>$Target/Property[Type="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine"]/VMName$</VMName>
+          <VMId>$Target/Property[Type="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine"]/VMId$</VMId>
+          <WarningThreshold>80</WarningThreshold>
+          <CriticalThreshold>95</CriticalThreshold>
+          <ConsecutiveSamples>2</ConsecutiveSamples>
+        </Configuration>
+      </UnitMonitor>
+      <UnitMonitor ID="HyperV.MPE.VMCPU.Aggregation.Monitor.AverageHypervisor" Accessibility="Public" Enabled="false" Target="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine" ParentMonitorID="Health!System.Health.PerformanceState" Remotable="true" Priority="Normal" TypeID="HyperV.MPE.VMCPU.Aggregation.MonitorType.AverageHypervisor" ConfirmDelivery="false">
+        <Category>PerformanceHealth</Category>
+        <AlertSettings AlertMessage="HyperV.MPE.VMCPU.Aggregation.Monitor.AverageHypervisor.AlertMessage">
+          <AlertOnState>Warning</AlertOnState>
+          <AutoResolve>true</AutoResolve>
+          <AlertPriority>Normal</AlertPriority>
+          <AlertSeverity>MatchMonitorHealth</AlertSeverity>
+          <AlertParameters>
+            <AlertParameter1>$Data/Context/Property[@Name='AvgHypervisor']$</AlertParameter1>
+            <AlertParameter2>$Data/Context/Property[@Name='ActualVMName']$</AlertParameter2>
+          </AlertParameters>
+        </AlertSettings>
+        <OperationalStates>
+          <OperationalState ID="Healthy" MonitorTypeStateID="Healthy" HealthState="Success"/>
+          <OperationalState ID="Warning" MonitorTypeStateID="Warning" HealthState="Warning"/>
+          <OperationalState ID="Critical" MonitorTypeStateID="Critical" HealthState="Error"/>
+        </OperationalStates>
+        <Configuration>
+          <IntervalSeconds>300</IntervalSeconds>
+          <VMName>$Target/Property[Type="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine"]/VMName$</VMName>
+          <VMId>$Target/Property[Type="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine"]/VMId$</VMId>
+          <WarningThreshold>10</WarningThreshold>
+          <CriticalThreshold>25</CriticalThreshold>
+          <ConsecutiveSamples>2</ConsecutiveSamples>
+        </Configuration>
+      </UnitMonitor>
+      <UnitMonitor ID="HyperV.MPE.VMCPU.Aggregation.Monitor.AverageTotal" Accessibility="Public" Enabled="false" Target="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine" ParentMonitorID="Health!System.Health.PerformanceState" Remotable="true" Priority="Normal" TypeID="HyperV.MPE.VMCPU.Aggregation.MonitorType.AverageTotal" ConfirmDelivery="false">
+        <Category>PerformanceHealth</Category>
+        <AlertSettings AlertMessage="HyperV.MPE.VMCPU.Aggregation.Monitor.AverageTotal.AlertMessage">
+          <AlertOnState>Warning</AlertOnState>
+          <AutoResolve>true</AutoResolve>
+          <AlertPriority>Normal</AlertPriority>
+          <AlertSeverity>MatchMonitorHealth</AlertSeverity>
+          <AlertParameters>
+            <AlertParameter1>$Data/Context/Property[@Name='AvgTotal']$</AlertParameter1>
+            <AlertParameter2>$Data/Context/Property[@Name='ActualVMName']$</AlertParameter2>
+          </AlertParameters>
+        </AlertSettings>
+        <OperationalStates>
+          <OperationalState ID="Healthy" MonitorTypeStateID="Healthy" HealthState="Success"/>
+          <OperationalState ID="Warning" MonitorTypeStateID="Warning" HealthState="Warning"/>
+          <OperationalState ID="Critical" MonitorTypeStateID="Critical" HealthState="Error"/>
+        </OperationalStates>
+        <Configuration>
+          <IntervalSeconds>300</IntervalSeconds>
+          <VMName>$Target/Property[Type="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine"]/VMName$</VMName>
+          <VMId>$Target/Property[Type="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine"]/VMId$</VMId>
+          <WarningThreshold>80</WarningThreshold>
+          <CriticalThreshold>95</CriticalThreshold>
+          <ConsecutiveSamples>2</ConsecutiveSamples>
+        </Configuration>
+      </UnitMonitor>
+      <UnitMonitor ID="HyperV.MPE.VMCPU.Aggregation.Monitor.MaximumTotal" Accessibility="Public" Enabled="false" Target="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine" ParentMonitorID="Health!System.Health.PerformanceState" Remotable="true" Priority="Normal" TypeID="HyperV.MPE.VMCPU.Aggregation.MonitorType.MaximumTotal" ConfirmDelivery="false">
+        <Category>PerformanceHealth</Category>
+        <AlertSettings AlertMessage="HyperV.MPE.VMCPU.Aggregation.Monitor.MaximumTotal.AlertMessage">
+          <AlertOnState>Warning</AlertOnState>
+          <AutoResolve>true</AutoResolve>
+          <AlertPriority>Normal</AlertPriority>
+          <AlertSeverity>MatchMonitorHealth</AlertSeverity>
+          <AlertParameters>
+            <AlertParameter1>$Data/Context/Property[@Name='MaxTotal']$</AlertParameter1>
+            <AlertParameter2>$Data/Context/Property[@Name='ActualVMName']$</AlertParameter2>
+          </AlertParameters>
+        </AlertSettings>
+        <OperationalStates>
+          <OperationalState ID="Healthy" MonitorTypeStateID="Healthy" HealthState="Success"/>
+          <OperationalState ID="Warning" MonitorTypeStateID="Warning" HealthState="Warning"/>
+          <OperationalState ID="Critical" MonitorTypeStateID="Critical" HealthState="Error"/>
+        </OperationalStates>
+        <Configuration>
+          <IntervalSeconds>300</IntervalSeconds>
+          <VMName>$Target/Property[Type="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine"]/VMName$</VMName>
+          <VMId>$Target/Property[Type="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine"]/VMId$</VMId>
+          <WarningThreshold>85</WarningThreshold>
+          <CriticalThreshold>95</CriticalThreshold>
+          <ConsecutiveSamples>2</ConsecutiveSamples>
+        </Configuration>
+      </UnitMonitor>
+      <UnitMonitor ID="HyperV.MPE.VMCPU.Aggregation.Monitor.SummedTotal" Accessibility="Public" Enabled="false" Target="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine" ParentMonitorID="Health!System.Health.PerformanceState" Remotable="true" Priority="Normal" TypeID="HyperV.MPE.VMCPU.Aggregation.MonitorType.SummedTotal" ConfirmDelivery="false">
+        <Category>PerformanceHealth</Category>
+        <AlertSettings AlertMessage="HyperV.MPE.VMCPU.Aggregation.Monitor.SummedTotal.AlertMessage">
+          <AlertOnState>Warning</AlertOnState>
+          <AutoResolve>true</AutoResolve>
+          <AlertPriority>Normal</AlertPriority>
+          <AlertSeverity>MatchMonitorHealth</AlertSeverity>
+          <AlertParameters>
+            <AlertParameter1>$Data/Context/Property[@Name='SumTotal']$</AlertParameter1>
+            <AlertParameter2>$Data/Context/Property[@Name='ActualVMName']$</AlertParameter2>
+          </AlertParameters>
+        </AlertSettings>
+        <OperationalStates>
+          <OperationalState ID="Healthy" MonitorTypeStateID="Healthy" HealthState="Success"/>
+          <OperationalState ID="Warning" MonitorTypeStateID="Warning" HealthState="Warning"/>
+          <OperationalState ID="Critical" MonitorTypeStateID="Critical" HealthState="Error"/>
+        </OperationalStates>
+        <Configuration>
+          <IntervalSeconds>300</IntervalSeconds>
+          <VMName>$Target/Property[Type="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine"]/VMName$</VMName>
+          <VMId>$Target/Property[Type="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine"]/VMId$</VMId>
+          <WarningThreshold>320</WarningThreshold>
+          <CriticalThreshold>380</CriticalThreshold>
+          <ConsecutiveSamples>2</ConsecutiveSamples>
+        </Configuration>
+      </UnitMonitor>
+      <UnitMonitor ID="HyperV.MPE.VMCPU.Aggregation.Monitor.VM.AverageWait" Accessibility="Public" Enabled="false" Target="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine" ParentMonitorID="Health!System.Health.PerformanceState" Remotable="true" Priority="Normal" TypeID="HyperV.MPE.VMCPU.Aggregation.MonitorType.VM.AverageWait" ConfirmDelivery="false">
+        <Category>PerformanceHealth</Category>
+        <AlertSettings AlertMessage="HyperV.MPE.VMCPU.Aggregation.Monitor.VM.AverageWait.AlertMessage">
+          <AlertOnState>Warning</AlertOnState>
+          <AutoResolve>true</AutoResolve>
+          <AlertPriority>Normal</AlertPriority>
+          <AlertSeverity>MatchMonitorHealth</AlertSeverity>
+          <AlertParameters>
+            <AlertParameter1>$Data/Context/Property[@Name='AvgWait']$</AlertParameter1>
+            <AlertParameter2>$Data/Context/Property[@Name='ActualVMName']$</AlertParameter2>
+          </AlertParameters>
+        </AlertSettings>
+        <OperationalStates>
+          <OperationalState ID="Healthy" MonitorTypeStateID="Healthy" HealthState="Success"/>
+          <OperationalState ID="Warning" MonitorTypeStateID="Warning" HealthState="Warning"/>
+          <OperationalState ID="Critical" MonitorTypeStateID="Critical" HealthState="Error"/>
+        </OperationalStates>
+        <Configuration>
+          <IntervalSeconds>300</IntervalSeconds>
+          <VMName>$Target/Property[Type="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine"]/VMName$</VMName>
+          <VMId>$Target/Property[Type="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine"]/VMId$</VMId>
+          <Mode>WaitDispatch</Mode>
+          <WarningThreshold>100000</WarningThreshold>
+          <CriticalThreshold>500000</CriticalThreshold>
+          <ConsecutiveSamples>2</ConsecutiveSamples>
+        </Configuration>
+      </UnitMonitor>
+      <UnitMonitor ID="HyperV.MPE.VMCPU.Aggregation.Monitor.VM.MaximumWait" Accessibility="Public" Enabled="false" Target="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine" ParentMonitorID="Health!System.Health.PerformanceState" Remotable="true" Priority="Normal" TypeID="HyperV.MPE.VMCPU.Aggregation.MonitorType.VM.MaximumWait" ConfirmDelivery="false">
+        <Category>PerformanceHealth</Category>
+        <AlertSettings AlertMessage="HyperV.MPE.VMCPU.Aggregation.Monitor.VM.MaximumWait.AlertMessage">
+          <AlertOnState>Warning</AlertOnState>
+          <AutoResolve>true</AutoResolve>
+          <AlertPriority>Normal</AlertPriority>
+          <AlertSeverity>MatchMonitorHealth</AlertSeverity>
+          <AlertParameters>
+            <AlertParameter1>$Data/Context/Property[@Name='MaxWait']$</AlertParameter1>
+            <AlertParameter2>$Data/Context/Property[@Name='ActualVMName']$</AlertParameter2>
+          </AlertParameters>
+        </AlertSettings>
+        <OperationalStates>
+          <OperationalState ID="Healthy" MonitorTypeStateID="Healthy" HealthState="Success"/>
+          <OperationalState ID="Warning" MonitorTypeStateID="Warning" HealthState="Warning"/>
+          <OperationalState ID="Critical" MonitorTypeStateID="Critical" HealthState="Error"/>
+        </OperationalStates>
+        <Configuration>
+          <IntervalSeconds>300</IntervalSeconds>
+          <VMName>$Target/Property[Type="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine"]/VMName$</VMName>
+          <VMId>$Target/Property[Type="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine"]/VMId$</VMId>
+          <Mode>WaitDispatch</Mode>
+          <WarningThreshold>250000</WarningThreshold>
+          <CriticalThreshold>1000000</CriticalThreshold>
+          <ConsecutiveSamples>2</ConsecutiveSamples>
+        </Configuration>
+      </UnitMonitor>
+      <UnitMonitor ID="HyperV.MPE.VMCPU.Aggregation.Monitor.VM.DispatchRate" Accessibility="Public" Enabled="false" Target="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine" ParentMonitorID="Health!System.Health.PerformanceState" Remotable="true" Priority="Normal" TypeID="HyperV.MPE.VMCPU.Aggregation.MonitorType.VM.DispatchRate" ConfirmDelivery="false">
+        <Category>PerformanceHealth</Category>
+        <AlertSettings AlertMessage="HyperV.MPE.VMCPU.Aggregation.Monitor.VM.DispatchRate.AlertMessage">
+          <AlertOnState>Warning</AlertOnState>
+          <AutoResolve>true</AutoResolve>
+          <AlertPriority>Normal</AlertPriority>
+          <AlertSeverity>MatchMonitorHealth</AlertSeverity>
+          <AlertParameters>
+            <AlertParameter1>$Data/Context/Property[@Name='SumDispatch']$</AlertParameter1>
+            <AlertParameter2>$Data/Context/Property[@Name='ActualVMName']$</AlertParameter2>
+          </AlertParameters>
+        </AlertSettings>
+        <OperationalStates>
+          <OperationalState ID="Healthy" MonitorTypeStateID="Healthy" HealthState="Success"/>
+          <OperationalState ID="Warning" MonitorTypeStateID="Warning" HealthState="Warning"/>
+          <OperationalState ID="Critical" MonitorTypeStateID="Critical" HealthState="Error"/>
+        </OperationalStates>
+        <Configuration>
+          <IntervalSeconds>300</IntervalSeconds>
+          <VMName>$Target/Property[Type="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine"]/VMName$</VMName>
+          <VMId>$Target/Property[Type="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine"]/VMId$</VMId>
+          <Mode>WaitDispatch</Mode>
+          <WarningThreshold>100000</WarningThreshold>
+          <CriticalThreshold>250000</CriticalThreshold>
+          <ConsecutiveSamples>2</ConsecutiveSamples>
+        </Configuration>
+      </UnitMonitor>
+      <UnitMonitor ID="HyperV.MPE.VMCPU.Aggregation.Monitor.VM.Contention" Accessibility="Public" Enabled="false" Target="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine" ParentMonitorID="Health!System.Health.PerformanceState" Remotable="true" Priority="Normal" TypeID="HyperV.MPE.VMCPU.Aggregation.MonitorType.VM.Contention" ConfirmDelivery="false">
+        <Category>PerformanceHealth</Category>
+        <AlertSettings AlertMessage="HyperV.MPE.VMCPU.Aggregation.Monitor.VM.Contention.AlertMessage">
+          <AlertOnState>Warning</AlertOnState>
+          <AutoResolve>true</AutoResolve>
+          <AlertPriority>Normal</AlertPriority>
+          <AlertSeverity>MatchMonitorHealth</AlertSeverity>
+          <AlertParameters>
+            <AlertParameter1>$Data/Context/Property[@Name='AvgContention']$</AlertParameter1>
+            <AlertParameter2>$Data/Context/Property[@Name='ActualVMName']$</AlertParameter2>
+          </AlertParameters>
+        </AlertSettings>
+        <OperationalStates>
+          <OperationalState ID="Healthy" MonitorTypeStateID="Healthy" HealthState="Success"/>
+          <OperationalState ID="Warning" MonitorTypeStateID="Warning" HealthState="Warning"/>
+          <OperationalState ID="Critical" MonitorTypeStateID="Critical" HealthState="Error"/>
+        </OperationalStates>
+        <Configuration>
+          <IntervalSeconds>300</IntervalSeconds>
+          <VMName>$Target/Property[Type="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine"]/VMName$</VMName>
+          <VMId>$Target/Property[Type="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine"]/VMId$</VMId>
+          <Mode>Contention</Mode>
+          <WarningThreshold>100000</WarningThreshold>
+          <CriticalThreshold>500000</CriticalThreshold>
+          <ConsecutiveSamples>2</ConsecutiveSamples>
+        </Configuration>
+      </UnitMonitor>
+      <UnitMonitor ID="HyperV.MPE.VMCPU.Aggregation.Monitor.VM.Wake" Accessibility="Public" Enabled="false" Target="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine" ParentMonitorID="Health!System.Health.PerformanceState" Remotable="true" Priority="Normal" TypeID="HyperV.MPE.VMCPU.Aggregation.MonitorType.VM.Wake" ConfirmDelivery="false">
+        <Category>PerformanceHealth</Category>
+        <AlertSettings AlertMessage="HyperV.MPE.VMCPU.Aggregation.Monitor.VM.Wake.AlertMessage">
+          <AlertOnState>Warning</AlertOnState>
+          <AutoResolve>true</AutoResolve>
+          <AlertPriority>Normal</AlertPriority>
+          <AlertSeverity>MatchMonitorHealth</AlertSeverity>
+          <AlertParameters>
+            <AlertParameter1>$Data/Context/Property[@Name='AvgWake']$</AlertParameter1>
+            <AlertParameter2>$Data/Context/Property[@Name='ActualVMName']$</AlertParameter2>
+          </AlertParameters>
+        </AlertSettings>
+        <OperationalStates>
+          <OperationalState ID="Healthy" MonitorTypeStateID="Healthy" HealthState="Success"/>
+          <OperationalState ID="Warning" MonitorTypeStateID="Warning" HealthState="Warning"/>
+          <OperationalState ID="Critical" MonitorTypeStateID="Critical" HealthState="Error"/>
+        </OperationalStates>
+        <Configuration>
+          <IntervalSeconds>300</IntervalSeconds>
+          <VMName>$Target/Property[Type="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine"]/VMName$</VMName>
+          <VMId>$Target/Property[Type="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine"]/VMId$</VMId>
+          <Mode>Wake</Mode>
+          <WarningThreshold>100000</WarningThreshold>
+          <CriticalThreshold>500000</CriticalThreshold>
+          <ConsecutiveSamples>2</ConsecutiveSamples>
+        </Configuration>
+      </UnitMonitor>
+      <UnitMonitor ID="HyperV.MPE.VMCPU.Aggregation.Monitor.Host.AverageRunTime" Accessibility="Public" Enabled="false" Target="HVDiscovery!Microsoft.Windows.HyperV.Discovery.ServerRole" ParentMonitorID="Health!System.Health.PerformanceState" Remotable="true" Priority="Normal" TypeID="HyperV.MPE.VMCPU.Aggregation.MonitorType.Host.AverageRunTime" ConfirmDelivery="false">
+        <Category>PerformanceHealth</Category>
+        <AlertSettings AlertMessage="HyperV.MPE.VMCPU.Aggregation.Monitor.Host.AverageRunTime.AlertMessage">
+          <AlertOnState>Warning</AlertOnState>
+          <AutoResolve>true</AutoResolve>
+          <AlertPriority>Normal</AlertPriority>
+          <AlertSeverity>MatchMonitorHealth</AlertSeverity>
+          <AlertParameters>
+            <AlertParameter1>$Data/Context/Property[@Name='HostValue']$</AlertParameter1>
+            <AlertParameter2>$Target/Host/Property[Type="Windows!Microsoft.Windows.Computer"]/NetworkName$</AlertParameter2>
+          </AlertParameters>
+        </AlertSettings>
+        <OperationalStates>
+          <OperationalState ID="Healthy" MonitorTypeStateID="Healthy" HealthState="Success"/>
+          <OperationalState ID="Warning" MonitorTypeStateID="Warning" HealthState="Warning"/>
+          <OperationalState ID="Critical" MonitorTypeStateID="Critical" HealthState="Error"/>
+        </OperationalStates>
+        <Configuration>
+          <IntervalSeconds>300</IntervalSeconds>
+          <Mode>HostTotal</Mode>
+          <WarningThreshold>80</WarningThreshold>
+          <CriticalThreshold>95</CriticalThreshold>
+          <ConsecutiveSamples>2</ConsecutiveSamples>
+        </Configuration>
+      </UnitMonitor>
+      <UnitMonitor ID="HyperV.MPE.VMCPU.Aggregation.Monitor.Host.SchedulerQueue" Accessibility="Public" Enabled="false" Target="HVDiscovery!Microsoft.Windows.HyperV.Discovery.ServerRole" ParentMonitorID="Health!System.Health.PerformanceState" Remotable="true" Priority="Normal" TypeID="HyperV.MPE.VMCPU.Aggregation.MonitorType.Host.SchedulerQueue" ConfirmDelivery="false">
+        <Category>PerformanceHealth</Category>
+        <AlertSettings AlertMessage="HyperV.MPE.VMCPU.Aggregation.Monitor.Host.SchedulerQueue.AlertMessage">
+          <AlertOnState>Warning</AlertOnState>
+          <AutoResolve>true</AutoResolve>
+          <AlertPriority>Normal</AlertPriority>
+          <AlertSeverity>MatchMonitorHealth</AlertSeverity>
+          <AlertParameters>
+            <AlertParameter1>$Data/Context/Property[@Name='HostValue']$</AlertParameter1>
+            <AlertParameter2>$Target/Host/Property[Type="Windows!Microsoft.Windows.Computer"]/NetworkName$</AlertParameter2>
+          </AlertParameters>
+        </AlertSettings>
+        <OperationalStates>
+          <OperationalState ID="Healthy" MonitorTypeStateID="Healthy" HealthState="Success"/>
+          <OperationalState ID="Warning" MonitorTypeStateID="Warning" HealthState="Warning"/>
+          <OperationalState ID="Critical" MonitorTypeStateID="Critical" HealthState="Error"/>
+        </OperationalStates>
+        <Configuration>
+          <IntervalSeconds>300</IntervalSeconds>
+          <Mode>Scheduler</Mode>
+          <WarningThreshold>2</WarningThreshold>
+          <CriticalThreshold>5</CriticalThreshold>
+          <ConsecutiveSamples>2</ConsecutiveSamples>
+        </Configuration>
+      </UnitMonitor>
+      <UnitMonitor ID="HyperV.MPE.VMCPU.Aggregation.Monitor.Host.vCPURatio" Accessibility="Public" Enabled="false" Target="HVDiscovery!Microsoft.Windows.HyperV.Discovery.ServerRole" ParentMonitorID="Health!System.Health.PerformanceState" Remotable="true" Priority="Normal" TypeID="HyperV.MPE.VMCPU.Aggregation.MonitorType.Host.vCPURatio" ConfirmDelivery="false">
+        <Category>PerformanceHealth</Category>
+        <AlertSettings AlertMessage="HyperV.MPE.VMCPU.Aggregation.Monitor.Host.vCPURatio.AlertMessage">
+          <AlertOnState>Warning</AlertOnState>
+          <AutoResolve>true</AutoResolve>
+          <AlertPriority>Normal</AlertPriority>
+          <AlertSeverity>MatchMonitorHealth</AlertSeverity>
+          <AlertParameters>
+            <AlertParameter1>$Data/Context/Property[@Name='HostValue']$</AlertParameter1>
+            <AlertParameter2>$Target/Host/Property[Type="Windows!Microsoft.Windows.Computer"]/NetworkName$</AlertParameter2>
+          </AlertParameters>
+        </AlertSettings>
+        <OperationalStates>
+          <OperationalState ID="Healthy" MonitorTypeStateID="Healthy" HealthState="Success"/>
+          <OperationalState ID="Warning" MonitorTypeStateID="Warning" HealthState="Warning"/>
+          <OperationalState ID="Critical" MonitorTypeStateID="Critical" HealthState="Error"/>
+        </OperationalStates>
+        <Configuration>
+          <IntervalSeconds>300</IntervalSeconds>
+          <Mode>Ratio</Mode>
+          <WarningThreshold>4</WarningThreshold>
+          <CriticalThreshold>8</CriticalThreshold>
+          <ConsecutiveSamples>2</ConsecutiveSamples>
+        </Configuration>
+      </UnitMonitor>
+    </Monitors>
+  </Monitoring>
+  <Presentation>
+    <Views>
+      <View ID="HyperV.MPE.VMCPU.Aggregation.AverageGuest.View" Accessibility="Public" Enabled="true" Target="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine" TypeID="SC!Microsoft.SystemCenter.PerformanceViewType" Visible="true">
+        <Category>Operations</Category>
+        <Criteria>
+          <RuleList>
+            <Rule>$MPElement[Name="HyperV.MPE.VMCPU.Aggregation.AverageGuest.Rule"]$</Rule>
+          </RuleList>
+        </Criteria>
+        <Presentation>
+          <DynamicTimeTicks>864000000000</DynamicTimeTicks>
+          <IsDynamic>1</IsDynamic>
+        </Presentation>
+      </View>
+      <View ID="HyperV.MPE.VMCPU.Aggregation.AverageHypervisor.View" Accessibility="Public" Enabled="true" Target="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine" TypeID="SC!Microsoft.SystemCenter.PerformanceViewType" Visible="true">
+        <Category>Operations</Category>
+        <Criteria>
+          <RuleList>
+            <Rule>$MPElement[Name="HyperV.MPE.VMCPU.Aggregation.AverageHypervisor.Rule"]$</Rule>
+          </RuleList>
+        </Criteria>
+        <Presentation>
+          <DynamicTimeTicks>864000000000</DynamicTimeTicks>
+          <IsDynamic>1</IsDynamic>
+        </Presentation>
+      </View>
+      <View ID="HyperV.MPE.VMCPU.Aggregation.AverageTotal.View" Accessibility="Public" Enabled="true" Target="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine" TypeID="SC!Microsoft.SystemCenter.PerformanceViewType" Visible="true">
+        <Category>Operations</Category>
+        <Criteria>
+          <RuleList>
+            <Rule>$MPElement[Name="HyperV.MPE.VMCPU.Aggregation.AverageTotal.Rule"]$</Rule>
+          </RuleList>
+        </Criteria>
+        <Presentation>
+          <DynamicTimeTicks>864000000000</DynamicTimeTicks>
+          <IsDynamic>1</IsDynamic>
+        </Presentation>
+      </View>
+      <View ID="HyperV.MPE.VMCPU.Aggregation.MaximumTotal.View" Accessibility="Public" Enabled="true" Target="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine" TypeID="SC!Microsoft.SystemCenter.PerformanceViewType" Visible="true">
+        <Category>Operations</Category>
+        <Criteria>
+          <RuleList>
+            <Rule>$MPElement[Name="HyperV.MPE.VMCPU.Aggregation.MaximumTotal.Rule"]$</Rule>
+          </RuleList>
+        </Criteria>
+        <Presentation>
+          <DynamicTimeTicks>864000000000</DynamicTimeTicks>
+          <IsDynamic>1</IsDynamic>
+        </Presentation>
+      </View>
+      <View ID="HyperV.MPE.VMCPU.Aggregation.SummedTotal.View" Accessibility="Public" Enabled="true" Target="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine" TypeID="SC!Microsoft.SystemCenter.PerformanceViewType" Visible="true">
+        <Category>Operations</Category>
+        <Criteria>
+          <RuleList>
+            <Rule>$MPElement[Name="HyperV.MPE.VMCPU.Aggregation.SummedTotal.Rule"]$</Rule>
+          </RuleList>
+        </Criteria>
+        <Presentation>
+          <DynamicTimeTicks>864000000000</DynamicTimeTicks>
+          <IsDynamic>1</IsDynamic>
+        </Presentation>
+      </View>
+      <View ID="HyperV.MPE.VMCPU.Aggregation.Dashboard.View" Accessibility="Public" Enabled="true" Target="System!System.Entity" TypeID="SC!Microsoft.SystemCenter.DashboardViewType" Visible="true">
+        <Category>Operations</Category>
+        <PanelConfiguration Columns="2" Rows="2">
+          <Cell Row="1" Column="1" ViewID="HyperV.MPE.VMCPU.Aggregation.AverageTotal.View"/>
+          <Cell Row="1" Column="2" ViewID="HyperV.MPE.VMCPU.Aggregation.MaximumTotal.View"/>
+          <Cell Row="2" Column="1" ViewID="HyperV.MPE.VMCPU.Aggregation.AverageGuest.View"/>
+          <Cell Row="2" Column="2" ViewID="HyperV.MPE.VMCPU.Aggregation.AverageHypervisor.View"/>
+        </PanelConfiguration>
+      </View>
+      <View ID="HyperV.MPE.VMCPU.Aggregation.VM.AverageWait.View" Accessibility="Public" Enabled="true" Target="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine" TypeID="SC!Microsoft.SystemCenter.PerformanceViewType" Visible="true">
+        <Category>Operations</Category>
+        <Criteria>
+          <RuleList>
+            <Rule>$MPElement[Name="HyperV.MPE.VMCPU.Aggregation.VM.AverageWait.Rule"]$</Rule>
+          </RuleList>
+        </Criteria>
+        <Presentation>
+          <DynamicTimeTicks>864000000000</DynamicTimeTicks>
+          <IsDynamic>1</IsDynamic>
+        </Presentation>
+      </View>
+      <View ID="HyperV.MPE.VMCPU.Aggregation.VM.MaximumWait.View" Accessibility="Public" Enabled="true" Target="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine" TypeID="SC!Microsoft.SystemCenter.PerformanceViewType" Visible="true">
+        <Category>Operations</Category>
+        <Criteria>
+          <RuleList>
+            <Rule>$MPElement[Name="HyperV.MPE.VMCPU.Aggregation.VM.MaximumWait.Rule"]$</Rule>
+          </RuleList>
+        </Criteria>
+        <Presentation>
+          <DynamicTimeTicks>864000000000</DynamicTimeTicks>
+          <IsDynamic>1</IsDynamic>
+        </Presentation>
+      </View>
+      <View ID="HyperV.MPE.VMCPU.Aggregation.VM.DispatchRate.View" Accessibility="Public" Enabled="true" Target="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine" TypeID="SC!Microsoft.SystemCenter.PerformanceViewType" Visible="true">
+        <Category>Operations</Category>
+        <Criteria>
+          <RuleList>
+            <Rule>$MPElement[Name="HyperV.MPE.VMCPU.Aggregation.VM.DispatchRate.Rule"]$</Rule>
+          </RuleList>
+        </Criteria>
+        <Presentation>
+          <DynamicTimeTicks>864000000000</DynamicTimeTicks>
+          <IsDynamic>1</IsDynamic>
+        </Presentation>
+      </View>
+      <View ID="HyperV.MPE.VMCPU.Aggregation.VM.Contention.View" Accessibility="Public" Enabled="true" Target="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine" TypeID="SC!Microsoft.SystemCenter.PerformanceViewType" Visible="true">
+        <Category>Operations</Category>
+        <Criteria>
+          <RuleList>
+            <Rule>$MPElement[Name="HyperV.MPE.VMCPU.Aggregation.VM.Contention.Rule"]$</Rule>
+          </RuleList>
+        </Criteria>
+        <Presentation>
+          <DynamicTimeTicks>864000000000</DynamicTimeTicks>
+          <IsDynamic>1</IsDynamic>
+        </Presentation>
+      </View>
+      <View ID="HyperV.MPE.VMCPU.Aggregation.VM.Wake.View" Accessibility="Public" Enabled="true" Target="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine" TypeID="SC!Microsoft.SystemCenter.PerformanceViewType" Visible="true">
+        <Category>Operations</Category>
+        <Criteria>
+          <RuleList>
+            <Rule>$MPElement[Name="HyperV.MPE.VMCPU.Aggregation.VM.Wake.Rule"]$</Rule>
+          </RuleList>
+        </Criteria>
+        <Presentation>
+          <DynamicTimeTicks>864000000000</DynamicTimeTicks>
+          <IsDynamic>1</IsDynamic>
+        </Presentation>
+      </View>
+      <View ID="HyperV.MPE.VMCPU.Aggregation.Host.AverageRunTime.View" Accessibility="Public" Enabled="true" Target="HVDiscovery!Microsoft.Windows.HyperV.Discovery.ServerRole" TypeID="SC!Microsoft.SystemCenter.PerformanceViewType" Visible="true">
+        <Category>Operations</Category>
+        <Criteria>
+          <RuleList>
+            <Rule>$MPElement[Name="HyperV.MPE.VMCPU.Aggregation.Host.AverageRunTime.Rule"]$</Rule>
+          </RuleList>
+        </Criteria>
+        <Presentation>
+          <DynamicTimeTicks>864000000000</DynamicTimeTicks>
+          <IsDynamic>1</IsDynamic>
+        </Presentation>
+      </View>
+      <View ID="HyperV.MPE.VMCPU.Aggregation.Host.SchedulerQueue.View" Accessibility="Public" Enabled="true" Target="HVDiscovery!Microsoft.Windows.HyperV.Discovery.ServerRole" TypeID="SC!Microsoft.SystemCenter.PerformanceViewType" Visible="true">
+        <Category>Operations</Category>
+        <Criteria>
+          <RuleList>
+            <Rule>$MPElement[Name="HyperV.MPE.VMCPU.Aggregation.Host.SchedulerQueue.Rule"]$</Rule>
+          </RuleList>
+        </Criteria>
+        <Presentation>
+          <DynamicTimeTicks>864000000000</DynamicTimeTicks>
+          <IsDynamic>1</IsDynamic>
+        </Presentation>
+      </View>
+      <View ID="HyperV.MPE.VMCPU.Aggregation.Host.vCPURatio.View" Accessibility="Public" Enabled="true" Target="HVDiscovery!Microsoft.Windows.HyperV.Discovery.ServerRole" TypeID="SC!Microsoft.SystemCenter.PerformanceViewType" Visible="true">
+        <Category>Operations</Category>
+        <Criteria>
+          <RuleList>
+            <Rule>$MPElement[Name="HyperV.MPE.VMCPU.Aggregation.Host.vCPURatio.Rule"]$</Rule>
+          </RuleList>
+        </Criteria>
+        <Presentation>
+          <DynamicTimeTicks>864000000000</DynamicTimeTicks>
+          <IsDynamic>1</IsDynamic>
+        </Presentation>
+      </View>
+    </Views>
+    <Folders>
+      <Folder ID="HyperV.MPE.VMCPU.Aggregation.Folder" Accessibility="Public" ParentFolder="SC!Microsoft.SystemCenter.Monitoring.ViewFolder.Root"/>
+      <Folder ID="HyperV.MPE.VMCPU.Aggregation.Scheduling.Folder" Accessibility="Public" ParentFolder="HyperV.MPE.VMCPU.Aggregation.Folder"/>
+      <Folder ID="HyperV.MPE.VMCPU.Aggregation.Host.Folder" Accessibility="Public" ParentFolder="HyperV.MPE.VMCPU.Aggregation.Folder"/>
+    </Folders>
+    <FolderItems>
+      <FolderItem ElementID="HyperV.MPE.VMCPU.Aggregation.Dashboard.View" ID="HyperV.MPE.VMCPU.Aggregation.Dashboard.View.FolderItem" Folder="HyperV.MPE.VMCPU.Aggregation.Folder"/>
+      <FolderItem ElementID="HyperV.MPE.VMCPU.Aggregation.AverageGuest.View" ID="HyperV.MPE.VMCPU.Aggregation.AverageGuest.View.FolderItem" Folder="HyperV.MPE.VMCPU.Aggregation.Folder"/>
+      <FolderItem ElementID="HyperV.MPE.VMCPU.Aggregation.AverageHypervisor.View" ID="HyperV.MPE.VMCPU.Aggregation.AverageHypervisor.View.FolderItem" Folder="HyperV.MPE.VMCPU.Aggregation.Folder"/>
+      <FolderItem ElementID="HyperV.MPE.VMCPU.Aggregation.AverageTotal.View" ID="HyperV.MPE.VMCPU.Aggregation.AverageTotal.View.FolderItem" Folder="HyperV.MPE.VMCPU.Aggregation.Folder"/>
+      <FolderItem ElementID="HyperV.MPE.VMCPU.Aggregation.MaximumTotal.View" ID="HyperV.MPE.VMCPU.Aggregation.MaximumTotal.View.FolderItem" Folder="HyperV.MPE.VMCPU.Aggregation.Folder"/>
+      <FolderItem ElementID="HyperV.MPE.VMCPU.Aggregation.SummedTotal.View" ID="HyperV.MPE.VMCPU.Aggregation.SummedTotal.View.FolderItem" Folder="HyperV.MPE.VMCPU.Aggregation.Folder"/>
+      <FolderItem ElementID="HyperV.MPE.VMCPU.Aggregation.VM.AverageWait.View" ID="HyperV.MPE.VMCPU.Aggregation.VM.AverageWait.View.FolderItem" Folder="HyperV.MPE.VMCPU.Aggregation.Scheduling.Folder"/>
+      <FolderItem ElementID="HyperV.MPE.VMCPU.Aggregation.VM.MaximumWait.View" ID="HyperV.MPE.VMCPU.Aggregation.VM.MaximumWait.View.FolderItem" Folder="HyperV.MPE.VMCPU.Aggregation.Scheduling.Folder"/>
+      <FolderItem ElementID="HyperV.MPE.VMCPU.Aggregation.VM.DispatchRate.View" ID="HyperV.MPE.VMCPU.Aggregation.VM.DispatchRate.View.FolderItem" Folder="HyperV.MPE.VMCPU.Aggregation.Scheduling.Folder"/>
+      <FolderItem ElementID="HyperV.MPE.VMCPU.Aggregation.VM.Contention.View" ID="HyperV.MPE.VMCPU.Aggregation.VM.Contention.View.FolderItem" Folder="HyperV.MPE.VMCPU.Aggregation.Scheduling.Folder"/>
+      <FolderItem ElementID="HyperV.MPE.VMCPU.Aggregation.VM.Wake.View" ID="HyperV.MPE.VMCPU.Aggregation.VM.Wake.View.FolderItem" Folder="HyperV.MPE.VMCPU.Aggregation.Scheduling.Folder"/>
+      <FolderItem ElementID="HyperV.MPE.VMCPU.Aggregation.Host.AverageRunTime.View" ID="HyperV.MPE.VMCPU.Aggregation.Host.AverageRunTime.View.FolderItem" Folder="HyperV.MPE.VMCPU.Aggregation.Host.Folder"/>
+      <FolderItem ElementID="HyperV.MPE.VMCPU.Aggregation.Host.SchedulerQueue.View" ID="HyperV.MPE.VMCPU.Aggregation.Host.SchedulerQueue.View.FolderItem" Folder="HyperV.MPE.VMCPU.Aggregation.Host.Folder"/>
+      <FolderItem ElementID="HyperV.MPE.VMCPU.Aggregation.Host.vCPURatio.View" ID="HyperV.MPE.VMCPU.Aggregation.Host.vCPURatio.View.FolderItem" Folder="HyperV.MPE.VMCPU.Aggregation.Host.Folder"/>
+    </FolderItems>
+    <StringResources>
+      <StringResource ID="HyperV.MPE.VMCPU.Aggregation.Monitor.AverageGuest.AlertMessage"/>
+      <StringResource ID="HyperV.MPE.VMCPU.Aggregation.Monitor.AverageHypervisor.AlertMessage"/>
+      <StringResource ID="HyperV.MPE.VMCPU.Aggregation.Monitor.AverageTotal.AlertMessage"/>
+      <StringResource ID="HyperV.MPE.VMCPU.Aggregation.Monitor.MaximumTotal.AlertMessage"/>
+      <StringResource ID="HyperV.MPE.VMCPU.Aggregation.Monitor.SummedTotal.AlertMessage"/>
+      <StringResource ID="HyperV.MPE.VMCPU.Aggregation.Monitor.VM.AverageWait.AlertMessage"/>
+      <StringResource ID="HyperV.MPE.VMCPU.Aggregation.Monitor.VM.MaximumWait.AlertMessage"/>
+      <StringResource ID="HyperV.MPE.VMCPU.Aggregation.Monitor.VM.DispatchRate.AlertMessage"/>
+      <StringResource ID="HyperV.MPE.VMCPU.Aggregation.Monitor.VM.Contention.AlertMessage"/>
+      <StringResource ID="HyperV.MPE.VMCPU.Aggregation.Monitor.VM.Wake.AlertMessage"/>
+      <StringResource ID="HyperV.MPE.VMCPU.Aggregation.Monitor.Host.AverageRunTime.AlertMessage"/>
+      <StringResource ID="HyperV.MPE.VMCPU.Aggregation.Monitor.Host.SchedulerQueue.AlertMessage"/>
+      <StringResource ID="HyperV.MPE.VMCPU.Aggregation.Monitor.Host.vCPURatio.AlertMessage"/>
+    </StringResources>
+  </Presentation>
+  <LanguagePacks>
+    <LanguagePack ID="ENU" IsDefault="true">
+      <DisplayStrings>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation">
+          <Name>Hyper-V VM CPU Aggregation</Name>
+          <Description>VM-level and host-level Hyper-V CPU collection and classic SCOM performance views.</Description>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.DataSource">
+          <Name>Hyper-V VM CPU shared data source</Name>
+          <Description>Legacy VM utilisation data source (five metrics). Each collection rule has overrideable IntervalSeconds.</Description>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Folder">
+          <Name>Hyper-V VM CPU (Aggregated)</Name>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Dashboard.View">
+          <Name>VM CPU Dashboard</Name>
+          <Description>Four-panel classic SCOM Operations console dashboard showing VM CPU averages and maximum.</Description>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.AverageGuest.Rule">
+          <Name>Collect VM CPU - Average % Guest Run Time</Name>
+          <Description>Average Guest CPU utilisation across all active vCPUs.</Description>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.AverageGuest.View">
+          <Name>Average % Guest Run Time</Name>
+          <Description>Average Guest CPU utilisation across all active vCPUs.</Description>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.AverageHypervisor.Rule">
+          <Name>Collect VM CPU - Average % Hypervisor Run Time</Name>
+          <Description>Average Hypervisor overhead across all active vCPUs.</Description>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.AverageHypervisor.View">
+          <Name>Average % Hypervisor Run Time</Name>
+          <Description>Average Hypervisor overhead across all active vCPUs.</Description>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.AverageTotal.Rule">
+          <Name>Collect VM CPU - Average % Total Run Time</Name>
+          <Description>Average Total CPU utilisation across active vCPUs (main capacity metric).</Description>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.AverageTotal.View">
+          <Name>Average % Total Run Time</Name>
+          <Description>Average Total CPU utilisation across active vCPUs (main capacity metric).</Description>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.MaximumTotal.Rule">
+          <Name>Collect VM CPU - Maximum vCPU % Total Run Time</Name>
+          <Description>The busiest individual vCPU, based on Total Run Time.</Description>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.MaximumTotal.View">
+          <Name>Maximum vCPU % Total Run Time</Name>
+          <Description>The busiest individual vCPU, based on Total Run Time.</Description>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.SummedTotal.Rule">
+          <Name>Collect VM CPU - Summed % Total Run Time</Name>
+          <Description>Sum of Total Run Time percentages; can exceed 100% on multi-vCPU VMs.</Description>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.SummedTotal.View">
+          <Name>Summed % Total Run Time</Name>
+          <Description>Sum of Total Run Time percentages; can exceed 100% on multi-vCPU VMs.</Description>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Scheduling.Folder">
+          <Name>VM CPU Scheduling &amp; Contention</Name>
+          <Description>Per-VM CPU scheduling and contention performance views.</Description>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Host.Folder">
+          <Name>Hyper-V Host CPU</Name>
+          <Description>Host CPU capacity and scheduling performance views.</Description>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Scheduling.DataSource">
+          <Name>Hyper-V VM scheduling data source</Name>
+          <Description>VM CPU wait, dispatch, contention, wake; checks for missing counters and emits no data on shutdown/migration.</Description>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Host.DataSource">
+          <Name>Hyper-V host CPU data source</Name>
+          <Description>Host processor utilisation, optional scheduler pressure, optional running VM vCPU/LP allocation ratio.</Description>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.VM.AverageWait.Rule">
+          <Name>Collect VM CPU - Average CPU Wait Time Per Dispatch</Name>
+          <Description>Dispatch-weighted mean wait time per VM across its active vCPUs; native counter units (reported as ns). Default: enabled. IntervalSeconds: 300, overrideable.</Description>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.VM.AverageWait.View">
+          <Name>Average CPU Wait Time Per Dispatch</Name>
+          <Description>Dispatch-weighted mean wait time per VM across its active vCPUs; native counter units (reported as ns).</Description>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.VM.MaximumWait.Rule">
+          <Name>Collect VM CPU - Maximum vCPU Wait Time Per Dispatch</Name>
+          <Description>Highest wait time per dispatch among vCPUs with positive dispatch rate; native counter units. Default: enabled. IntervalSeconds: 300, overrideable.</Description>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.VM.MaximumWait.View">
+          <Name>Maximum vCPU Wait Time Per Dispatch</Name>
+          <Description>Highest wait time per dispatch among vCPUs with positive dispatch rate; native counter units.</Description>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.VM.DispatchRate.Rule">
+          <Name>Collect VM CPU - Logical Processor Dispatches/sec (VM Total)</Name>
+          <Description>Sum of dispatch rates across this VM's vCPUs. Default: enabled. IntervalSeconds: 300, overrideable.</Description>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.VM.DispatchRate.View">
+          <Name>Logical Processor Dispatches/sec (VM Total)</Name>
+          <Description>Sum of dispatch rates across this VM's vCPUs.</Description>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.VM.Contention.Rule">
+          <Name>Collect VM CPU - Average CPU Contention Time Per Dispatch</Name>
+          <Description>Dispatch-weighted mean CPU contention time per dispatch; supported by tested Server 2025 hosts only, no samples when absent. Default: enabled. IntervalSeconds: 300, overrideable.</Description>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.VM.Contention.View">
+          <Name>Average CPU Contention Time Per Dispatch</Name>
+          <Description>Dispatch-weighted mean CPU contention time per dispatch; supported by tested Server 2025 hosts only, no samples when absent.</Description>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.VM.Wake.Rule">
+          <Name>Collect VM CPU - Average CPU Wake Up Time Per Dispatch</Name>
+          <Description>Dispatch-weighted mean CPU wake-up time per dispatch; optional, where counter exists. Default: disabled. IntervalSeconds: 300, overrideable.</Description>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.VM.Wake.View">
+          <Name>Average CPU Wake Up Time Per Dispatch</Name>
+          <Description>Dispatch-weighted mean CPU wake-up time per dispatch; optional, where counter exists.</Description>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Host.AverageRunTime.Rule">
+          <Name>Collect Host CPU - Host Logical Processor % Total Run Time (Average)</Name>
+          <Description>Average % Total Run Time across host logical processors (excluding _Total). Default: enabled. IntervalSeconds: 300, overrideable.</Description>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Host.AverageRunTime.View">
+          <Name>Host Logical Processor % Total Run Time (Average)</Name>
+          <Description>Average % Total Run Time across host logical processors (excluding _Total).</Description>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Host.SchedulerQueue.Rule">
+          <Name>Collect Host CPU - Scheduler Local Run List Size (Max LP)</Name>
+          <Description>Maximum scheduler local run-list size among the host logical processors; optional where counter exists. Default: disabled. IntervalSeconds: 300, overrideable.</Description>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Host.SchedulerQueue.View">
+          <Name>Scheduler Local Run List Size (Max LP)</Name>
+          <Description>Maximum scheduler local run-list size among the host logical processors; optional where counter exists.</Description>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Host.vCPURatio.Rule">
+          <Name>Collect Host CPU - Running vCPU-to-Logical-Processor Ratio</Name>
+          <Description>Total configured vCPUs of RUNNING VMs on this host divided by logical processor count; dimensionless capacity indicator, not CPU usage. Default: disabled. IntervalSeconds: 300, overrideable.</Description>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Host.vCPURatio.View">
+          <Name>Running vCPU-to-Logical-Processor Ratio</Name>
+          <Description>Total configured vCPUs of RUNNING VMs on this host divided by logical processor count; dimensionless capacity indicator, not CPU usage.</Description>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine">
+          <Name>Hyper-V VM CPU – Persistent Virtual Machine</Name>
+          <Description>Unhosted virtual machine identity keyed by the Hyper-V VM GUID. Ordinary live migration retains the VM GUID and therefore the same SCOM identity.</Description>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.PersistentVirtualMachine.Discovery">
+          <Name>Discover persistent Hyper-V VM CPU objects and current owner</Name>
+          <Description>Discovers GUID-keyed VMs every 300 seconds. Uses local Get-VM; if bulk enumeration fails, resolves VMs individually from Hyper-V WMI. Invalid VM registrations are isolated so healthy VMs continue to be discovered. Cluster GUIDs remain stable during migration.</Description>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.AverageGuest">
+          <Name>Monitor - Average % Guest Run Time</Name>
+          <Description>Three-state monitor for Average % Guest Run Time. Disabled by default. Warning and Critical thresholds, check interval and consecutive sample count are overrideable. Metric: mean across vCPUs; unit: %. Configure appropriate thresholds before enabling.</Description>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.AverageGuest" SubElementID="Healthy">
+          <Name>Healthy</Name>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.AverageGuest" SubElementID="Warning">
+          <Name>Warning</Name>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.AverageGuest" SubElementID="Critical">
+          <Name>Critical</Name>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.AverageGuest.AlertMessage">
+          <Name>Hyper-V CPU threshold - Average % Guest Run Time</Name>
+          <Description>Average % Guest Run Time reached an unhealthy state. Object: {1}. Current reading: {0} (%). Warning and Critical thresholds are available in the monitor effective configuration. Review the alert context, workload, and the related performance view.</Description>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.AverageHypervisor">
+          <Name>Monitor - Average % Hypervisor Run Time</Name>
+          <Description>Three-state monitor for Average % Hypervisor Run Time. Disabled by default. Warning and Critical thresholds, check interval and consecutive sample count are overrideable. Metric: mean across vCPUs; unit: %. Configure appropriate thresholds before enabling.</Description>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.AverageHypervisor" SubElementID="Healthy">
+          <Name>Healthy</Name>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.AverageHypervisor" SubElementID="Warning">
+          <Name>Warning</Name>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.AverageHypervisor" SubElementID="Critical">
+          <Name>Critical</Name>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.AverageHypervisor.AlertMessage">
+          <Name>Hyper-V CPU threshold - Average % Hypervisor Run Time</Name>
+          <Description>Average % Hypervisor Run Time reached an unhealthy state. Object: {1}. Current reading: {0} (%). Warning and Critical thresholds are available in the monitor effective configuration. Review the alert context, workload, and the related performance view.</Description>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.AverageTotal">
+          <Name>Monitor - Average % Total Run Time</Name>
+          <Description>Three-state monitor for Average % Total Run Time. Disabled by default. Warning and Critical thresholds, check interval and consecutive sample count are overrideable. Metric: mean across vCPUs; unit: %. Configure appropriate thresholds before enabling.</Description>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.AverageTotal" SubElementID="Healthy">
+          <Name>Healthy</Name>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.AverageTotal" SubElementID="Warning">
+          <Name>Warning</Name>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.AverageTotal" SubElementID="Critical">
+          <Name>Critical</Name>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.AverageTotal.AlertMessage">
+          <Name>Hyper-V CPU threshold - Average % Total Run Time</Name>
+          <Description>Average % Total Run Time reached an unhealthy state. Object: {1}. Current reading: {0} (%). Warning and Critical thresholds are available in the monitor effective configuration. Review the alert context, workload, and the related performance view.</Description>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.MaximumTotal">
+          <Name>Monitor - Maximum vCPU % Total Run Time</Name>
+          <Description>Three-state monitor for Maximum vCPU % Total Run Time. Disabled by default. Warning and Critical thresholds, check interval and consecutive sample count are overrideable. Metric: maximum vCPU; unit: %. Configure appropriate thresholds before enabling.</Description>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.MaximumTotal" SubElementID="Healthy">
+          <Name>Healthy</Name>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.MaximumTotal" SubElementID="Warning">
+          <Name>Warning</Name>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.MaximumTotal" SubElementID="Critical">
+          <Name>Critical</Name>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.MaximumTotal.AlertMessage">
+          <Name>Hyper-V CPU threshold - Maximum vCPU % Total Run Time</Name>
+          <Description>Maximum vCPU % Total Run Time reached an unhealthy state. Object: {1}. Current reading: {0} (%). Warning and Critical thresholds are available in the monitor effective configuration. Review the alert context, workload, and the related performance view.</Description>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.SummedTotal">
+          <Name>Monitor - Summed % Total Run Time</Name>
+          <Description>Three-state monitor for Summed % Total Run Time. Disabled by default. Warning and Critical thresholds, check interval and consecutive sample count are overrideable. Metric: sum; threshold depends on vCPU count; unit: % across all vCPUs. Configure appropriate thresholds before enabling.</Description>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.SummedTotal" SubElementID="Healthy">
+          <Name>Healthy</Name>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.SummedTotal" SubElementID="Warning">
+          <Name>Warning</Name>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.SummedTotal" SubElementID="Critical">
+          <Name>Critical</Name>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.SummedTotal.AlertMessage">
+          <Name>Hyper-V CPU threshold - Summed % Total Run Time</Name>
+          <Description>Summed % Total Run Time reached an unhealthy state. Object: {1}. Current reading: {0} (% across all vCPUs). Warning and Critical thresholds are available in the monitor effective configuration. Review the alert context, workload, and the related performance view.</Description>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.VM.AverageWait">
+          <Name>Monitor - Average CPU Wait Time Per Dispatch</Name>
+          <Description>Three-state monitor for Average CPU Wait Time Per Dispatch. Disabled by default. Warning and Critical thresholds, check interval and consecutive sample count are overrideable. Metric: dispatch-weighted mean; unit: native time units per dispatch. Configure appropriate thresholds before enabling.</Description>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.VM.AverageWait" SubElementID="Healthy">
+          <Name>Healthy</Name>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.VM.AverageWait" SubElementID="Warning">
+          <Name>Warning</Name>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.VM.AverageWait" SubElementID="Critical">
+          <Name>Critical</Name>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.VM.AverageWait.AlertMessage">
+          <Name>Hyper-V CPU threshold - Average CPU Wait Time Per Dispatch</Name>
+          <Description>Average CPU Wait Time Per Dispatch reached an unhealthy state. Object: {1}. Current reading: {0} (native time units per dispatch). Warning and Critical thresholds are available in the monitor effective configuration. Review the alert context, workload, and the related performance view.</Description>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.VM.MaximumWait">
+          <Name>Monitor - Maximum vCPU Wait Time Per Dispatch</Name>
+          <Description>Three-state monitor for Maximum vCPU Wait Time Per Dispatch. Disabled by default. Warning and Critical thresholds, check interval and consecutive sample count are overrideable. Metric: maximum vCPU; unit: native time units per dispatch. Configure appropriate thresholds before enabling.</Description>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.VM.MaximumWait" SubElementID="Healthy">
+          <Name>Healthy</Name>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.VM.MaximumWait" SubElementID="Warning">
+          <Name>Warning</Name>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.VM.MaximumWait" SubElementID="Critical">
+          <Name>Critical</Name>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.VM.MaximumWait.AlertMessage">
+          <Name>Hyper-V CPU threshold - Maximum vCPU Wait Time Per Dispatch</Name>
+          <Description>Maximum vCPU Wait Time Per Dispatch reached an unhealthy state. Object: {1}. Current reading: {0} (native time units per dispatch). Warning and Critical thresholds are available in the monitor effective configuration. Review the alert context, workload, and the related performance view.</Description>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.VM.DispatchRate">
+          <Name>Monitor - Logical Processor Dispatches/sec (VM Total)</Name>
+          <Description>Three-state monitor for Logical Processor Dispatches/sec (VM Total). Disabled by default. Warning and Critical thresholds, check interval and consecutive sample count are overrideable. Metric: sum across vCPUs; unit: dispatches/sec. Configure appropriate thresholds before enabling.</Description>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.VM.DispatchRate" SubElementID="Healthy">
+          <Name>Healthy</Name>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.VM.DispatchRate" SubElementID="Warning">
+          <Name>Warning</Name>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.VM.DispatchRate" SubElementID="Critical">
+          <Name>Critical</Name>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.VM.DispatchRate.AlertMessage">
+          <Name>Hyper-V CPU threshold - Logical Processor Dispatches/sec (VM Total)</Name>
+          <Description>Logical Processor Dispatches/sec (VM Total) reached an unhealthy state. Object: {1}. Current reading: {0} (dispatches/sec). Warning and Critical thresholds are available in the monitor effective configuration. Review the alert context, workload, and the related performance view.</Description>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.VM.Contention">
+          <Name>Monitor - Average CPU Contention Time Per Dispatch</Name>
+          <Description>Three-state monitor for Average CPU Contention Time Per Dispatch. Disabled by default. Warning and Critical thresholds, check interval and consecutive sample count are overrideable. Metric: dispatch-weighted mean; unit: native time units per dispatch. Configure appropriate thresholds before enabling.</Description>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.VM.Contention" SubElementID="Healthy">
+          <Name>Healthy</Name>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.VM.Contention" SubElementID="Warning">
+          <Name>Warning</Name>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.VM.Contention" SubElementID="Critical">
+          <Name>Critical</Name>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.VM.Contention.AlertMessage">
+          <Name>Hyper-V CPU threshold - Average CPU Contention Time Per Dispatch</Name>
+          <Description>Average CPU Contention Time Per Dispatch reached an unhealthy state. Object: {1}. Current reading: {0} (native time units per dispatch). Warning and Critical thresholds are available in the monitor effective configuration. Review the alert context, workload, and the related performance view.</Description>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.VM.Wake">
+          <Name>Monitor - Average CPU Wake Up Time Per Dispatch</Name>
+          <Description>Three-state monitor for Average CPU Wake Up Time Per Dispatch. Disabled by default. Warning and Critical thresholds, check interval and consecutive sample count are overrideable. Metric: dispatch-weighted mean; unit: native time units per dispatch. Configure appropriate thresholds before enabling.</Description>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.VM.Wake" SubElementID="Healthy">
+          <Name>Healthy</Name>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.VM.Wake" SubElementID="Warning">
+          <Name>Warning</Name>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.VM.Wake" SubElementID="Critical">
+          <Name>Critical</Name>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.VM.Wake.AlertMessage">
+          <Name>Hyper-V CPU threshold - Average CPU Wake Up Time Per Dispatch</Name>
+          <Description>Average CPU Wake Up Time Per Dispatch reached an unhealthy state. Object: {1}. Current reading: {0} (native time units per dispatch). Warning and Critical thresholds are available in the monitor effective configuration. Review the alert context, workload, and the related performance view.</Description>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.Host.AverageRunTime">
+          <Name>Monitor - Host Logical Processor % Total Run Time (Average)</Name>
+          <Description>Three-state monitor for Host Logical Processor % Total Run Time (Average). Disabled by default. Warning and Critical thresholds, check interval and consecutive sample count are overrideable. Metric: mean across host LPs; unit: %. Configure appropriate thresholds before enabling.</Description>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.Host.AverageRunTime" SubElementID="Healthy">
+          <Name>Healthy</Name>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.Host.AverageRunTime" SubElementID="Warning">
+          <Name>Warning</Name>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.Host.AverageRunTime" SubElementID="Critical">
+          <Name>Critical</Name>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.Host.AverageRunTime.AlertMessage">
+          <Name>Hyper-V CPU threshold - Host Logical Processor % Total Run Time (Average)</Name>
+          <Description>Host Logical Processor % Total Run Time (Average) reached an unhealthy state. Object: {1}. Current reading: {0} (%). Warning and Critical thresholds are available in the monitor effective configuration. Review the alert context, workload, and the related performance view.</Description>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.Host.SchedulerQueue">
+          <Name>Monitor - Scheduler Local Run List Size (Max LP)</Name>
+          <Description>Three-state monitor for Scheduler Local Run List Size (Max LP). Disabled by default. Warning and Critical thresholds, check interval and consecutive sample count are overrideable. Metric: max among host LPs; unit: entries. Configure appropriate thresholds before enabling.</Description>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.Host.SchedulerQueue" SubElementID="Healthy">
+          <Name>Healthy</Name>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.Host.SchedulerQueue" SubElementID="Warning">
+          <Name>Warning</Name>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.Host.SchedulerQueue" SubElementID="Critical">
+          <Name>Critical</Name>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.Host.SchedulerQueue.AlertMessage">
+          <Name>Hyper-V CPU threshold - Scheduler Local Run List Size (Max LP)</Name>
+          <Description>Scheduler Local Run List Size (Max LP) reached an unhealthy state. Object: {1}. Current reading: {0} (entries). Warning and Critical thresholds are available in the monitor effective configuration. Review the alert context, workload, and the related performance view.</Description>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.Host.vCPURatio">
+          <Name>Monitor - Running vCPU-to-Logical-Processor Ratio</Name>
+          <Description>Three-state monitor for Running vCPU-to-Logical-Processor Ratio. Disabled by default. Warning and Critical thresholds, check interval and consecutive sample count are overrideable. Metric: running VM vCPU count divided by host LP count; unit: vCPU per LP. Configure appropriate thresholds before enabling.</Description>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.Host.vCPURatio" SubElementID="Healthy">
+          <Name>Healthy</Name>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.Host.vCPURatio" SubElementID="Warning">
+          <Name>Warning</Name>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.Host.vCPURatio" SubElementID="Critical">
+          <Name>Critical</Name>
+        </DisplayString>
+        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation.Monitor.Host.vCPURatio.AlertMessage">
+          <Name>Hyper-V CPU threshold - Running vCPU-to-Logical-Processor Ratio</Name>
+          <Description>Running vCPU-to-Logical-Processor Ratio reached an unhealthy state. Object: {1}. Current reading: {0} (vCPU per LP). Warning and Critical thresholds are available in the monitor effective configuration. Review the alert context, workload, and the related performance view.</Description>
+        </DisplayString>
+      </DisplayStrings>
+    </LanguagePack>
+  </LanguagePacks>
+</ManagementPack>
