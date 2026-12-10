@@ -80,3 +80,9 @@ Distribution and licensing pending review.
 ---
 
 **MicroMagic** · Independently developed community software; not an official Microsoft product.
+
+<!-- micromagic-illustrated-guide -->
+## Illustrated administration guide
+
+- [PDF guide](docs/MicroMagic_HyperV_VM_CPU_2.1.0.2.pdf)
+- [Editable Word guide](docs/MicroMagic_HyperV_VM_CPU_2.1.0.2.docx)
