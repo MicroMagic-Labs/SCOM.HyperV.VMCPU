@@ -1,10 +1,10 @@
 <p align="center"><img src="assets/micromagic-logo.webp" width="192" alt="MicroMagic logo"></p>
 
-# MicroMagic | Hyper-V VM CPU Aggregation
+# MicroMagic | SCOM Hyper-V VM CPU Monitoring Management Pack
 
 > **Smarter monitoring. Less noise. More control.**
 
-Independent community management pack for System Center Operations Manager (SCOM).
+Free, open-source Hyper-V CPU performance monitoring for Microsoft System Center Operations Manager (SCOM). Collect aggregated virtual machine CPU utilisation and host scheduling metrics, with persistent VM identities designed to retain performance history across live migration and opt-in threshold monitors.
 
 **Status:** community preview · **Source version:** 2.1.0.2
 
