@@ -153,7 +153,7 @@ SCOM output series are not necessarily native PerfMon paths. VM means, maxima, s
 
 ## Upgrades and removal
 
-Before upgrading, back up your overrides, check the dependencies and validate both a clean import and an in-place upgrade. Compatible releases will retain the MP and workflow IDs and sealing key. Bear in mind that removing an MP can remove discovered objects and interrupt monitoring history. If you're moving from an unsealed version to a sealed one, plan that as a separate migration rather than a routine upgrade.
+For a compatible sealed upgrade, check dependencies and import the newer sealed MP directly over the installed version. Keep separate unsealed override MPs installed: there is no need to export or reimport them. Compatible releases preserve the MP and workflow IDs and sealing key. Verify effective overrides afterwards. Routine configuration backups are good practice, not an upgrade prerequisite. Bear in mind that removing an MP can remove discovered objects and interrupt monitoring history. If you're moving from an unsealed version to a sealed one, plan that as a separate migration rather than a routine upgrade.
 
 See the [release checklist](RELEASE-CHECKLIST.md) for outstanding validation. No sealed binary or verified compatibility matrix has been published.
 
@@ -165,7 +165,7 @@ Not every counter is available on every Hyper-V host. The supplied thresholds ar
 
 MicroMagic is a community project, shared in the hope that it makes life a little easier for other SCOM administrators. It is independently developed and is not an official Microsoft product or endorsed or supported by Microsoft.
 
-The software and documentation are provided as-is, without warranties or guarantees of accuracy, reliability, fitness for a particular purpose or uninterrupted operation. Use them at your own risk. Please review the code and configuration, back up your overrides and test in a safe, non-production environment before deploying to production.
+The software and documentation are provided as-is, without warranties or guarantees of accuracy, reliability, fitness for a particular purpose or uninterrupted operation. Use them at your own risk. Please review the code and configuration, maintain routine backups and test in a safe, non-production environment before deploying to production.
 
 To the extent permitted by applicable law, MicroMagic and contributors accept no liability for loss, damage, downtime, missed alerts or other consequences arising from use of, or inability to use, the software or documentation. Nothing in this notice excludes liability that cannot lawfully be excluded. Community support is best-effort; there is no guaranteed response time or commitment to ongoing maintenance.
 
