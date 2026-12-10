@@ -43,7 +43,7 @@ The [administration guide](docs/Administration-Guide.md) has the full list of de
 
 ## Source and releases
 
-- [Management pack XML](src/HyperV.MPE.VMCPU.Aggregation.xml) — development source, not a sealed release.
+- [Management pack XML](src/HyperV.VMCPU.Aggregation.xml) — development source, not a sealed release.
 - [Release checklist](docs/RELEASE-CHECKLIST.md) — validation requirements.
 - [Releases](https://github.com/MicroMagic-Labs/SCOM.HyperV.VMCPU/releases) — no published sealed release yet.
 

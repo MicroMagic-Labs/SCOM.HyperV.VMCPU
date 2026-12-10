@@ -2,10 +2,10 @@
 <ManagementPack xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:xsl="http://www.w3.org/1999/XSL/Transform" ContentReadable="true" SchemaVersion="2.0">
   <Manifest>
     <Identity>
-      <ID>HyperV.MPE.VMCPU.Aggregation</ID>
+      <ID>HyperV.VMCPU.Aggregation</ID>
       <Version>2.1.0.2</Version>
     </Identity>
-    <Name>HyperV.MPE.VMCPU.Aggregation</Name>
+    <Name>HyperV.VMCPU.Aggregation</Name>
     <References>
       <Reference Alias="System">
         <ID>System.Library</ID>
@@ -2908,7 +2908,7 @@ catch {
   <LanguagePacks>
     <LanguagePack ID="ENU" IsDefault="true">
       <DisplayStrings>
-        <DisplayString ElementID="HyperV.MPE.VMCPU.Aggregation">
+        <DisplayString ElementID="HyperV.VMCPU.Aggregation">
           <Name>Hyper-V VM CPU Aggregation</Name>
           <Description>VM-level and host-level Hyper-V CPU collection and classic SCOM performance views.</Description>
         </DisplayString>
