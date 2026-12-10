@@ -1,6 +1,6 @@
 # Hyper-V VM CPU Aggregation — administration guide
 
-**MicroMagic | Source version 2.1.0.2 | Pre-release**
+**MicroMagic | Source version 2.1.0.2 | Community preview**
 
 ## Why this management pack exists
 
