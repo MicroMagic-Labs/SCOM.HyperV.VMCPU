@@ -6,6 +6,8 @@
 
 Free, open-source Hyper-V CPU performance monitoring for Microsoft System Center Operations Manager (SCOM). Collect aggregated virtual machine CPU utilisation and host scheduling metrics, with persistent VM identities designed to retain performance history across live migration and opt-in threshold monitors.
 
+**[⬇ Download the sealed management pack and PDF guide (ZIP)](https://github.com/MicroMagic-Labs/SCOM.HyperV.VMCPU/releases/download/v2.1.0.2-preview/HyperV.VMCPU.Aggregation-2.1.0.2-community-preview.zip)**
+
 **Status:** community preview · **Source version:** 2.1.0.2
 
 ## Why this management pack exists
