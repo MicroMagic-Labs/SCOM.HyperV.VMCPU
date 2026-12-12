@@ -1,4 +1,4 @@
-<p align="center"><img src="assets/micromagic-logo.webp" width="192" alt="MicroMagic logo"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/MicroMagic-Labs/SCOM.HyperV.VMCPU/acca8c6ed7d99e98123a22c5d020b3351e0dfb72/assets/micromagic-logo.webp" width="192" alt="MicroMagic logo"></p>
 
 # MicroMagic | SCOM Hyper-V VM CPU Monitoring Management Pack
 
@@ -30,31 +30,31 @@ Some counters depend on the host OS. If a counter is unavailable, you may see no
 
 In **Monitoring**, expand **Hyper-V VM CPU (Aggregated)** to find the VM CPU dashboard and performance views. Expand **Hyper-V Host CPU** to check host utilisation and scheduler load.
 
-<img src="assets/screenshots/cpu-monitoring-views.png" width="322" alt="SCOM Monitoring tree showing aggregated VM CPU views, the dashboard and host CPU counters">
+<img src="https://raw.githubusercontent.com/MicroMagic-Labs/SCOM.HyperV.VMCPU/acca8c6ed7d99e98123a22c5d020b3351e0dfb72/assets/screenshots/cpu-monitoring-views.png" width="322" alt="SCOM Monitoring tree showing aggregated VM CPU views, the dashboard and host CPU counters">
 
 Open **VM CPU Scheduling & Contention** to compare wait time, contention, wake-up time and dispatch rates.
 
-<img src="assets/screenshots/scheduling-and-contention.png" width="332" alt="SCOM scheduling views for per-dispatch timings, dispatches per second and maximum vCPU wait time">
+<img src="https://raw.githubusercontent.com/MicroMagic-Labs/SCOM.HyperV.VMCPU/acca8c6ed7d99e98123a22c5d020b3351e0dfb72/assets/screenshots/scheduling-and-contention.png" width="332" alt="SCOM scheduling views for per-dispatch timings, dispatches per second and maximum vCPU wait time">
 
 ### Host CPU utilisation
 
 Each line shows the average total run time across one host's logical processors. The green line peaks above 80% around 16:45, then drops below 40% by 16:50.
 
-![Average logical processor total run time for four Hyper-V hosts](assets/screenshots/host-processor-run-time.png)
+![Average logical processor total run time for four Hyper-V hosts](https://raw.githubusercontent.com/MicroMagic-Labs/SCOM.HyperV.VMCPU/acca8c6ed7d99e98123a22c5d020b3351e0dfb72/assets/screenshots/host-processor-run-time.png)
 
 ### Guest and hypervisor run time
 
 Compare the same VM across the two charts. At 17:00, the red line reaches about 45% guest run time and 10% hypervisor run time. The charts use different vertical scales.
 
-![Average guest run time for three VMs, with a brief peak at 17:00](assets/screenshots/guest-run-time.png)
+![Average guest run time for three VMs, with a brief peak at 17:00](https://raw.githubusercontent.com/MicroMagic-Labs/SCOM.HyperV.VMCPU/acca8c6ed7d99e98123a22c5d020b3351e0dfb72/assets/screenshots/guest-run-time.png)
 
-![Average hypervisor run time for the same VMs over the same interval](assets/screenshots/hypervisor-run-time.png)
+![Average hypervisor run time for the same VMs over the same interval](https://raw.githubusercontent.com/MicroMagic-Labs/SCOM.HyperV.VMCPU/acca8c6ed7d99e98123a22c5d020b3351e0dfb72/assets/screenshots/hypervisor-run-time.png)
 
 ### SquaredUp dashboard example
 
 This [SquaredUp](https://ds.squaredup.com/) dashboard shows one day of Hyper-V CPU performance data collected by the management pack. Compare guest and hypervisor run time with the busiest vCPU, then check whether peaks in summed CPU usage coincide with longer waits for dispatch.
 
-![SquaredUp dashboard comparing guest, hypervisor, average, maximum and summed CPU run time with maximum vCPU wait time per dispatch](assets/screenshots/squaredup-hyperv-cpu.png)
+![SquaredUp dashboard comparing guest, hypervisor, average, maximum and summed CPU run time with maximum vCPU wait time per dispatch](https://raw.githubusercontent.com/MicroMagic-Labs/SCOM.HyperV.VMCPU/acca8c6ed7d99e98123a22c5d020b3351e0dfb72/assets/screenshots/squaredup-hyperv-cpu.png)
 
 ## Default monitoring configuration
 
@@ -73,7 +73,7 @@ Once discovery and collection have had a chance to run, take a look at the class
 
 **Get to know your workload before switching on alerts.** All 13 threshold monitors are disabled by default on purpose. Enable the ones that make sense for you, and adjust their thresholds and consecutive sample counts. Wake time, scheduler queue and vCPU ratio collection rules are also opt-in.
 
-The [administration guide](docs/Administration-Guide.md) has the full list of dependencies, workflows, defaults, overrides, tasks and views, along with the finer technical details.
+See the [administration guide (PDF)](docs/MicroMagic_HyperV_VM_CPU_2.1.0.2.pdf) for setup instructions and monitoring details.
 
 ## Source and releases
 
@@ -104,14 +104,35 @@ Found a bug, spotted something that could be better, or have an idea for a usefu
 
 ## Licence
 
-The [MIT licence](LICENSE) covers MicroMagic-authored software and accompanying documentation. Obtain Microsoft management packs and other prerequisites separately under the terms of their original publishers.
+The MIT licence covers MicroMagic-authored software and accompanying documentation. Obtain Microsoft management packs and other prerequisites separately under the terms of their original publishers.
+
+<details>
+<summary>MIT licence terms</summary>
+
+MIT License
+
+Copyright (c) 2026 MicroMagic
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+</details>
 
 ---
 
 **MicroMagic** · Independently developed community software; not an official Microsoft product.
-
-<!-- micromagic-illustrated-guide -->
-## Illustrated administration guide
-
-- [PDF guide](docs/MicroMagic_HyperV_VM_CPU_2.1.0.2.pdf)
-- [Editable Word guide](docs/MicroMagic_HyperV_VM_CPU_2.1.0.2.docx)
