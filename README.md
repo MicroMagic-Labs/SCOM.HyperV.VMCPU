@@ -28,11 +28,11 @@ Some counters depend on the host OS. If a counter is unavailable, you may see no
 
 In **Monitoring**, expand **Hyper-V VM CPU (Aggregated)** to find the VM CPU dashboard and performance views. Expand **Hyper-V Host CPU** to check host utilisation and scheduler load.
 
-![SCOM Monitoring tree showing aggregated VM CPU views, the dashboard and host CPU counters](assets/screenshots/cpu-monitoring-views.png)
+<img src="assets/screenshots/cpu-monitoring-views.png" width="322" alt="SCOM Monitoring tree showing aggregated VM CPU views, the dashboard and host CPU counters">
 
 Open **VM CPU Scheduling & Contention** to compare wait time, contention, wake-up time and dispatch rates.
 
-![SCOM scheduling views for per-dispatch timings, dispatches per second and maximum vCPU wait time](assets/screenshots/scheduling-and-contention.png)
+<img src="assets/screenshots/scheduling-and-contention.png" width="332" alt="SCOM scheduling views for per-dispatch timings, dispatches per second and maximum vCPU wait time">
 
 ### Host CPU utilisation
 
