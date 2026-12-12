@@ -22,6 +22,32 @@ The idea behind this pack is simple: give each VM a useful set of CPU metrics, w
 
 Some counters depend on the host OS. If a counter is unavailable, you may see no samples rather than a zero.
 
+## Screenshots and monitoring examples
+
+### Finding the CPU views
+
+In **Monitoring**, expand **Hyper-V VM CPU (Aggregated)** to find the VM CPU dashboard and performance views. Expand **Hyper-V Host CPU** to check host utilisation and scheduler load.
+
+![SCOM Monitoring tree showing aggregated VM CPU views, the dashboard and host CPU counters](assets/screenshots/cpu-monitoring-views.png)
+
+Open **VM CPU Scheduling & Contention** to compare wait time, contention, wake-up time and dispatch rates.
+
+![SCOM scheduling views for per-dispatch timings, dispatches per second and maximum vCPU wait time](assets/screenshots/scheduling-and-contention.png)
+
+### Host CPU utilisation
+
+Each line shows the average total run time across one host's logical processors. The green line peaks above 80% around 16:45, then drops below 40% by 16:50.
+
+![Average logical processor total run time for four Hyper-V hosts](assets/screenshots/host-processor-run-time.png)
+
+### Guest and hypervisor run time
+
+Compare the same VM across the two charts. At 17:00, the red line reaches about 45% guest run time and 10% hypervisor run time. The charts use different vertical scales.
+
+![Average guest run time for three VMs, with a brief peak at 17:00](assets/screenshots/guest-run-time.png)
+
+![Average hypervisor run time for the same VMs over the same interval](assets/screenshots/hypervisor-run-time.png)
+
 ## Default monitoring configuration
 
 | Workflow type | Total | Enabled in source |
