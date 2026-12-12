@@ -48,6 +48,12 @@ Compare the same VM across the two charts. At 17:00, the red line reaches about 
 
 ![Average hypervisor run time for the same VMs over the same interval](assets/screenshots/hypervisor-run-time.png)
 
+### SquaredUp dashboard example
+
+This [SquaredUp](https://ds.squaredup.com/) dashboard shows one day of Hyper-V CPU performance data collected by the management pack. Compare guest and hypervisor run time with the busiest vCPU, then check whether peaks in summed CPU usage coincide with longer waits for dispatch.
+
+![SquaredUp dashboard comparing guest, hypervisor, average, maximum and summed CPU run time with maximum vCPU wait time per dispatch](assets/screenshots/squaredup-hyperv-cpu.png)
+
 ## Default monitoring configuration
 
 | Workflow type | Total | Enabled in source |
