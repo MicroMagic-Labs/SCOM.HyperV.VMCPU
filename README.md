@@ -8,6 +8,8 @@ Free Hyper-V CPU performance monitoring for Microsoft System Center Operations M
 
 **[⬇ Download the sealed management pack and PDF guide (ZIP)](https://github.com/MicroMagic-Labs/SCOM.HyperV.VMCPU/releases/download/v2.1.0.2-preview/HyperV.VMCPU.Aggregation-2.1.0.2-community-preview.zip)**
 
+[Download the sealed management pack only (.mp)](https://raw.githubusercontent.com/MicroMagic-Labs/SCOM.HyperV.VMCPU/main/HyperV.VMCPU.Aggregation.mp)
+
 **Status:** community preview · **Release version:** 2.1.0.2
 
 ## Why this management pack exists
