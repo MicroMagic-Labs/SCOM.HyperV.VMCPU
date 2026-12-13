@@ -6,11 +6,11 @@
 
 Free Hyper-V CPU performance monitoring for Microsoft System Center Operations Manager (SCOM). Collect aggregated virtual machine CPU utilisation and host scheduling metrics, with persistent VM identities designed to retain performance history across live migration and opt-in threshold monitors.
 
-**[⬇ Download the sealed management pack and PDF guide (ZIP)](https://github.com/MicroMagic-Labs/SCOM.HyperV.VMCPU/releases/download/v2.1.0.2-preview/HyperV.VMCPU.Aggregation-2.1.0.2-community-preview.zip)**
+**[⬇ Download the sealed management pack and PDF guide (ZIP)](https://github.com/MicroMagic-Labs/SCOM.HyperV.VMCPU/releases/download/v2.1.0.2/HyperV.VMCPU.Aggregation-2.1.0.2.zip)**
 
 [Download the sealed management pack only (.mp)](https://raw.githubusercontent.com/MicroMagic-Labs/SCOM.HyperV.VMCPU/main/HyperV.VMCPU.Aggregation.mp)
 
-**Status:** community preview · **Release version:** 2.1.0.2
+**Release version:** 2.1.0.2
 
 ## Why this management pack exists
 
@@ -58,6 +58,13 @@ This [SquaredUp](https://ds.squaredup.com/) dashboard shows one day of Hyper-V C
 
 ![SquaredUp dashboard comparing guest, hypervisor, average, maximum and summed CPU run time with maximum vCPU wait time per dispatch](https://raw.githubusercontent.com/MicroMagic-Labs/SCOM.HyperV.VMCPU/acca8c6ed7d99e98123a22c5d020b3351e0dfb72/assets/screenshots/squaredup-hyperv-cpu.png)
 
+## Changelog
+
+| Version | Date | Change type | What changed |
+| --- | --- | --- | --- |
+| 2.1.0.2 | 10 Dec 2026 | Sealed release | Standardised the pack identity as `HyperV.VMCPU.Aggregation`. Existing workflow IDs and the 13 metric families were retained. |
+| 2.1.0.1 | — | Earlier design | Documented 13 CPU metric families and optional threshold monitors. Administrators could collect performance data before enabling alerts. |
+
 ## Default monitoring configuration
 
 | Workflow type | Total | Enabled by default |
@@ -79,9 +86,9 @@ See the [administration guide (PDF)](MicroMagic_HyperV_VM_CPU_2.1.0.2.pdf) for s
 
 ## Downloads and releases
 
-- [Releases](https://github.com/MicroMagic-Labs/SCOM.HyperV.VMCPU/releases) — sealed community preview downloads and SHA-256 checksums.
+- [Releases](https://github.com/MicroMagic-Labs/SCOM.HyperV.VMCPU/releases) — sealed management packs and SHA-256 checksums.
 
-Obtain the prerequisites listed in the administration guide from their original publishers. The preview ZIP contains the sealed MicroMagic pack, its guide, release notes, MIT licence and checksums. Test the preview in a development management group before rolling it out.
+Obtain the prerequisites listed in the administration guide from their original publishers. The release ZIP contains the sealed MicroMagic pack, its guide, release notes, MIT licence and checksums. Test the pack in a development management group before rolling it out.
 
 ## Limitations
 
